@@ -1,0 +1,179 @@
+(ns grafir.gql.validate-test
+  (:require
+    [clojure.string :as str]
+    [clojure.test :refer [deftest is testing]]
+    [grafir.gql.parser :as parser]
+    [grafir.gql.validate :as validate]
+    [grafir.schema.core :as schema]))
+
+
+(def ^:private test-schema
+  (schema/compile-schema
+    {:auth-mode :permissive
+     :directives {:tag {:locations [:FIELD :QUERY]
+                        :repeatable? true
+                        :args {:name {:type [:non-null :String]}}}
+                  :once {:locations [:FIELD]
+                         :repeatable? false
+                         :args {}}}
+     :types {:Role {:kind :enum
+                    :values [:ADMIN :USER]}
+             :Node {:kind :interface
+                    :fields {:id {:type [:non-null :ID]}}}
+             :User {:kind :object
+                    :interfaces [:Node]
+                    :fields {:id {:type [:non-null :ID]}
+                             :name {:type [:non-null :String]}
+                             :age {:type :Int}
+                             :role {:type :Role}
+                             :friends {:type [:list :User]
+                                       :args {:limit {:type :Int :default 10}}}}}
+             :Post {:kind :object
+                    :interfaces [:Node]
+                    :fields {:id {:type [:non-null :ID]}
+                             :title {:type [:non-null :String]}
+                             :author {:type :User}}}
+             :SearchResult {:kind :union
+                            :members [:User :Post]}
+             :UserLookup {:kind :input-object
+                          :one-of? true
+                          :fields {:id {:type :ID}
+                                   :email {:type :String}}}
+             :UserFilter {:kind :input-object
+                          :fields {:name {:type [:non-null :String]}
+                                   :role {:type :Role}}}
+             :Query {:fields {:user {:type :User
+                                     :args {:id {:type [:non-null :ID]}}}
+                              :findUser {:type :User
+                                         :args {:by {:type [:non-null :UserLookup]}}}
+                              :filterUsers {:type [:list :User]
+                                            :args {:filter {:type [:non-null :UserFilter]}}}
+                              :node {:type :Node
+                                     :args {:id {:type [:non-null :ID]}}}
+                              :search {:type [:list :SearchResult]
+                                       :args {:q {:type :String}}}}}
+             :Mutation {:fields {:renameUser {:type :User
+                                              :args {:id {:type [:non-null :ID]}
+                                                     :name {:type [:non-null :String]}}}}}}}))
+
+
+(defn- validate-str
+  ([q]
+   (validate/validate-document test-schema (parser/parse-document q)))
+  ([q opts]
+   (validate/validate-document test-schema (parser/parse-document q) opts)))
+
+
+(deftest valid-documents-test
+  (testing "valid query with fragments, variables, interfaces, unions, @oneOf, and introspection"
+    (is (= [] (validate-str "{ user(id: \"1\") { id name __typename } }")))
+    (is (= [] (validate-str "query GetUser($id: ID!) { user(id: $id) { ...UserFields } } fragment UserFields on User { id name }")))
+    (is (= [] (validate-str "{ node(id: \"1\") { id ... on User { name } ... on Post { title } } }")))
+    (is (= [] (validate-str "{ search(q: \"hi\") { __typename ... on User { name } ... on Post { title } } }")))
+    (is (= [] (validate-str "{ findUser(by: { id: \"1\" }) { id } }")))
+    (is (= [] (validate-str "{ __schema { types { name } } __type(name: \"User\") { name } }")))
+    (is (= [] (validate-str "{ user(id: \"1\") @tag(name: \"a\") @tag(name: \"b\") { id } }")))
+    (is (= [] (validate-str "{ user(id: \"1\") {} }")))))
+
+
+(deftest executable-and-unsupported-features-test
+  (testing "rejects SDL definitions in executable document"
+    (let [errs (validate-str "type Foo { id: ID } query { user(id: \"1\") { id } }")]
+      (is (seq errs))
+      (is (some #(str/includes? (:message %) "non-executable") errs))))
+
+  (testing "rejects subscription operations (REQ-n6kf2)"
+    (let [errs (validate-str "subscription { user(id: \"1\") { id } }")]
+      (is (seq errs))
+      (is (some #(str/includes? (:message %) "Subscriptions are not supported") errs))))
+
+  (testing "rejects @defer and @stream directives (REQ-n6kf2)"
+    (let [errs1 (validate-str "{ user(id: \"1\") { ... @defer { name } } }")
+          errs2 (validate-str "{ search @stream { __typename } }")]
+      (is (some #(str/includes? (:message %) "@defer") errs1))
+      (is (some #(str/includes? (:message %) "@stream") errs2)))))
+
+
+(deftest operations-and-fragments-test
+  (testing "unique operation names and lone anonymous operation"
+    (is (seq (validate-str "query A { user(id: \"1\") { id } } query A { user(id: \"2\") { id } }")))
+    (is (seq (validate-str "{ user(id: \"1\") { id } } query B { user(id: \"2\") { id } }"))))
+
+  (testing "fragment rules: unique, known, unused, composite, possible, cycles"
+    (is (seq (validate-str "query { user(id: \"1\") { ...F } } fragment F on User { id } fragment F on User { name }")))
+    (is (seq (validate-str "query { user(id: \"1\") { ...Missing } }")))
+    (is (seq (validate-str "query { user(id: \"1\") { id } } fragment Unused on User { name }")))
+    (is (seq (validate-str "query { user(id: \"1\") { id } } fragment Bad on String { id }")))
+    (is (seq (validate-str "query { user(id: \"1\") { ... on Post { title } } }")))
+    ;; Direct and indirect fragment cycles (checked via grafir.kernel/has-cycle?)
+    (let [cycle-errs (validate-str "query { user(id: \"1\") { ...A } }
+                                    fragment A on User { ...B }
+                                    fragment B on User { ...A }")]
+      (is (seq cycle-errs))
+      (is (some #(str/includes? (:message %) "within itself") cycle-errs)))))
+
+
+(deftest fields-and-merging-test
+  (testing "unknown field and leaf selection rules"
+    (is (seq (validate-str "{ user(id: \"1\") { nonexistent } }")))
+    (is (seq (validate-str "{ user(id: \"1\") { name { sub } } }")))
+    (is (seq (validate-str "{ user(id: \"1\") }"))))
+
+  (testing "overlapping fields can merge"
+    (is (= [] (validate-str "{ user(id: \"1\") { id id } }")))
+    (is (seq (validate-str "{ user(id: \"1\") { x: id x: name } }")))
+    (is (seq (validate-str "{ a: user(id: \"1\") { id } a: user(id: \"2\") { id } }")))))
+
+
+(deftest arguments-values-and-oneof-test
+  (testing "known, unique, and required arguments"
+    (is (seq (validate-str "{ user(id: \"1\", bad: 2) { id } }")))
+    (is (seq (validate-str "{ user(id: \"1\", id: \"2\") { id } }")))
+    (is (seq (validate-str "{ user { id } }"))))
+
+  (testing "values of correct type and @oneOf input objects"
+    (is (seq (validate-str "{ user(id: true) { id } }")))
+    (is (seq (validate-str "{ filterUsers(filter: { name: \"A\", role: BOGUS }) { id } }")))
+    (is (seq (validate-str "{ filterUsers(filter: { role: ADMIN }) { id } }")))
+    ;; @oneOf must have exactly one non-null field
+    (is (seq (validate-str "{ findUser(by: {}) { id } }")))
+    (is (seq (validate-str "{ findUser(by: { id: \"1\", email: \"a@b\" }) { id } }")))
+    (is (seq (validate-str "{ findUser(by: { id: null }) { id } }")))))
+
+
+(deftest directives-and-variables-test
+  (testing "directive location and uniqueness"
+    (is (seq (validate-str "{ user(id: \"1\") @unknown { id } }")))
+    (is (seq (validate-str "query @once { user(id: \"1\") { id } }")))
+    (is (seq (validate-str "{ user(id: \"1\") @once @once { id } }"))))
+
+  (testing "variable rules"
+    (is (seq (validate-str "query($id: ID!, $id: ID!) { user(id: $id) { id } }")))
+    (is (seq (validate-str "query($u: User) { user(id: \"1\") { id } }")))
+    (is (seq (validate-str "query { user(id: $undef) { id } }")))
+    (is (seq (validate-str "query($unused: Int) { user(id: \"1\") { id } }")))
+    ;; Nullable variable in non-null position without default
+    (is (seq (validate-str "query($id: ID) { user(id: $id) { id } }")))
+    ;; Nullable variable WITH non-null default IS allowed
+    (is (= [] (validate-str "query($id: ID = \"1\") { user(id: $id) { id } }")))))
+
+
+(deftest dos-limits-test
+  (testing "max-depth limit"
+    (let [deep-q "{ user(id: \"1\") { friends { friends { id } } } }"]
+      (is (= [] (validate-str deep-q {:max-depth 4})))
+      (let [errs (validate-str deep-q {:max-depth 2})]
+        (is (seq errs))
+        (is (some #(str/includes? (:message %) "depth") errs)))))
+
+  (testing "max-aliases limit"
+    (let [q "{ a: user(id: \"1\") { id } b: user(id: \"2\") { id } c: user(id: \"3\") { id } }"]
+      (is (= [] (validate-str q {:max-aliases 3})))
+      (let [errs (validate-str q {:max-aliases 2})]
+        (is (seq errs))
+        (is (some #(str/includes? (:message %) "Alias") errs)))))
+
+  (testing "max-errors stops early"
+    (let [q "{ a b c d e f g h }"
+          errs (validate-str q {:max-errors 3})]
+      (is (= 3 (count errs))))))
