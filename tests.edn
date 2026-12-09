@@ -1,0 +1,7 @@
+#kaocha/v1
+{:tests [{:id :grafir
+          :test-paths ["modules/grafir/test"]
+          :source-paths ["modules/grafir/src"]}
+         {:id :grafir-pg
+          :test-paths ["modules/grafir-pg/test"]
+          :source-paths ["modules/grafir-pg/src"]}]}

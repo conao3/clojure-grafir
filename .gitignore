@@ -1,0 +1,15 @@
+.cpcache/
+.nrepl-port
+.calva/
+.clj-kondo/.cache/
+.lsp/
+.claude-dev/
+target/
+result
+result-*
+lean/.lake/
+audit/.lake/
+test-oracle/node_modules/
+*.class
+*.jar
+.DS_Store

@@ -1,0 +1,6 @@
+[[generate]]
+lang = "clojure"
+lake-dir = "lean"
+output-dir = "modules/grafir/src/grafir/generated"
+path = "grafir.generated"
+modules = ["Grafir.Cycle", "Grafir.Cost", "Grafir.Shaper"]

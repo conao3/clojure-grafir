@@ -1,0 +1,22 @@
+{:linters {:unused-binding {:level :warning}
+           :unused-referred-var {:level :warning}
+           :unused-namespace {:level :warning}
+           :unresolved-symbol {:level :error}}
+ :config-in-ns {grafir.generated.grafir.cycle {:linters {:unused-binding {:level :off}
+                                                         :unused-private-var {:level :off}
+                                                         :shadowed-var {:level :off}
+                                                         :redundant-let {:level :off}
+                                                         :redundant-fn-wrapper {:level :off}
+                                                         :unused-referred-var {:level :off}}}
+                grafir.generated.grafir.cost {:linters {:unused-binding {:level :off}
+                                                        :unused-private-var {:level :off}
+                                                        :shadowed-var {:level :off}
+                                                        :redundant-let {:level :off}
+                                                        :redundant-fn-wrapper {:level :off}
+                                                        :unused-referred-var {:level :off}}}
+                grafir.generated.grafir.shaper {:linters {:unused-binding {:level :off}
+                                                          :unused-private-var {:level :off}
+                                                          :shadowed-var {:level :off}
+                                                          :redundant-let {:level :off}
+                                                          :redundant-fn-wrapper {:level :off}
+                                                          :unused-referred-var {:level :off}}}}}

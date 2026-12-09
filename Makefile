@@ -1,0 +1,42 @@
+GENERATED := modules/grafir/src/grafir/generated
+
+.PHONY: check check-fast check-generated check-lint check-clj audit generate format test-core test-pg test-oracle
+
+check-fast:
+	nix fmt -- --ci
+	lake -d lean build --wfail
+	$(MAKE) check-generated
+	$(MAKE) check-lint
+	$(MAKE) check-clj
+
+check: check-fast test-oracle test-pg
+
+generate:
+	lake -d lean build --wfail
+	leanfran generate
+
+check-generated:
+	bash scripts/check-generated.sh
+
+check-lint:
+	clj-kondo --lint modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test
+	cljstyle check modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test
+
+check-clj:
+	clojure -M:test --skip-meta :integration
+
+test-core:
+	clojure -M:test-core
+
+test-pg:
+	bash scripts/run-pg-tests.sh
+
+test-oracle:
+	node test-oracle/run.mjs
+
+audit:
+	lake -d audit build --wfail
+
+format:
+	nix fmt
+	cljstyle fix modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test

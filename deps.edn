@@ -1,0 +1,19 @@
+{:paths []
+ :deps {io.github.conao3/grafir {:local/root "modules/grafir"}
+        io.github.conao3/grafir-pg {:local/root "modules/grafir-pg"}}
+ :aliases
+ {:test {:extra-paths ["modules/grafir/test" "modules/grafir-pg/test"]
+         :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
+                      org.clojure/test.check {:mvn/version "1.1.3"}}
+         :main-opts ["-m" "kaocha.runner"]}
+  :test-core {:replace-deps {io.github.conao3/grafir {:local/root "modules/grafir"}
+                             lambdaisland/kaocha {:mvn/version "1.91.1392"}
+                             org.clojure/test.check {:mvn/version "1.1.3"}}
+              :extra-paths ["modules/grafir/test"]
+              :main-opts ["-m" "kaocha.runner" "--focus" "grafir"]}
+  :test-pg {:extra-paths ["modules/grafir/test" "modules/grafir-pg/test"]
+            :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
+                         org.clojure/test.check {:mvn/version "1.1.3"}}
+            :main-opts ["-m" "kaocha.runner" "--focus" "grafir-pg"]}
+  :oracle {:replace-deps {io.github.conao3/grafir {:local/root "modules/grafir"}}
+           :extra-paths ["test-oracle"]}}}
