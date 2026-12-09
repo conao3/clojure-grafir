@@ -1,0 +1,13 @@
+{
+  "name": "grafir-test-oracle",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Differential specification oracle comparing Grafir against graphql-js (GraphQL September 2026)",
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "dependencies": {
+    "graphql": "^17.1.0"
+  }
+}

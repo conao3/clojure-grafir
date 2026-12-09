@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo_root"
 
-tmp_dir="$(mktemp -d)"
+tmp_dir="$(mktemp -d /tmp/grafir-pg-XXXXXX)"
 pg_data="$tmp_dir/pgdata"
 pg_sock="$tmp_dir/sock"
 mkdir -p "$pg_sock"

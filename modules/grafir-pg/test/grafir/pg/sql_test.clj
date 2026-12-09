@@ -1,0 +1,245 @@
+(ns grafir.pg.sql-test
+  (:require
+    [clojure.string :as str]
+    [clojure.test :refer [deftest is testing]]
+    [grafir.adapter :as adapter]
+    [grafir.pg.core :as pg]
+    [grafir.pg.sql :as sql]
+    [grafir.pg.types :as types]
+    [grafir.schema.core :as schema])
+  (:import
+    (java.util
+      UUID)))
+
+
+(deftest compile-root-select-test
+  (testing "parameterized root select with filters, sort, limit cap, and offset"
+    (let [u1 (UUID/fromString "11111111-2222-3333-4444-555555555555")
+          [q & params]
+          (pg/compile-root-select
+            {:table :users
+             :pk :id
+             :pk-type :uuid
+             :columns [{:field :id :column :id :pg-type :uuid}
+                       {:field :name :column :name :pg-type :text}]
+             :row-authz [:= :tenant_id :ctx/tenant-id]
+             :ctx {:ctx/tenant-id "acme"}
+             :filters-spec {:name_search {:column :name :op :ilike :pg-type :text}
+                            :id_in {:column :id :op :in :pg-type :uuid}}
+             :filter {:name_search "%alice%"
+                      :id_in [u1]}
+             :sorts-spec {:name {:column :name :pg-type :text}}
+             :sort {:by :name :dir :desc}
+             :limit 500
+             :field-max 25
+             :offset 10})]
+      (is (str/includes? q "SELECT \"_t\".\"id\" AS \"id\", \"_t\".\"name\" AS \"name\" FROM \"users\" AS \"_t\""))
+      (is (str/includes? q "WHERE \"_t\".\"tenant_id\" = ? AND \"_t\".\"id\" IN (?) AND \"_t\".\"name\" ILIKE ?"))
+      (is (str/includes? q "ORDER BY \"_t\".\"name\" DESC, \"_t\".\"id\" ASC"))
+      (is (str/includes? q "LIMIT ? OFFSET ?"))
+      ;; Never interpolates user values into SQL text
+      (is (not (str/includes? q "acme")))
+      (is (not (str/includes? q "alice")))
+      ;; Respects min(requested-limit, field-max)
+      (is (= ["acme" u1 "%alice%" 25 10] params)))))
+
+
+(deftest compile-child-batch-select-test
+  (testing "one-to-many LATERAL per-parent Top-N query offline"
+    (let [[q & params]
+          (pg/compile-child-batch-select
+            {:table :posts
+             :pk :id
+             :pk-type :uuid
+             :fk :author_id
+             :parent-key-type :uuid
+             :columns [{:field :id :column :id :pg-type :uuid}
+                       {:field :title :column :title :pg-type :text}]
+             :sorts-spec {:created_at {:column :created_at :pg-type :timestamptz}}
+             :sort {:by :created_at :dir :desc}
+             :limit 50
+             :field-max 10})]
+      (is (str/includes? q "SELECT \"_p\".\"_k\" AS \"_grafir_parent_key\", \"_c\".*"))
+      (is (str/includes? q "FROM unnest(?::uuid[]) WITH ORDINALITY AS \"_p\"(\"_k\", \"_ord\")"))
+      (is (str/includes? q "CROSS JOIN LATERAL ("))
+      (is (str/includes? q "WHERE \"_t\".\"author_id\" = \"_p\".\"_k\""))
+      (is (str/includes? q "ORDER BY \"_t\".\"created_at\" DESC, \"_t\".\"id\" ASC"))
+      (is (str/includes? q "LIMIT ?"))
+      (is (str/ends-with? q "ORDER BY \"_p\".\"_ord\""))
+      (is (= [:$parent-keys 10] params))))
+
+  (testing "many-to-many join-table LATERAL query"
+    (let [p1 (UUID/fromString "11111111-1111-1111-1111-111111111111")
+          [q & params]
+          (pg/compile-child-batch-select
+            {:table :tags
+             :pk :id
+             :pk-type :uuid
+             :join {:through :post_tags
+                    :parent-col :post_id
+                    :child-col :tag_id
+                    :child-pk :id}
+             :parent-key-type :uuid
+             :parent-keys [p1]
+             :columns [{:field :id :column :id :pg-type :uuid}
+                       {:field :name :column :name :pg-type :text}]
+             :field-max 5})]
+      (is (str/includes? q "FROM \"post_tags\" AS \"_j\" INNER JOIN \"tags\" AS \"_t\" ON \"_t\".\"id\" = \"_j\".\"tag_id\""))
+      (is (str/includes? q "WHERE \"_j\".\"post_id\" = \"_p\".\"_k\""))
+      (is (types/pg-array? (first params)))
+      (is (= [p1] (:values (first params))))
+      (is (= 5 (second params)))))
+
+  (testing "to-one cardinality caps per-parent limit to 1"
+    (let [[_ & params]
+          (pg/compile-child-batch-select
+            {:table :users
+             :pk :id
+             :fk :id
+             :parent-key-type :uuid
+             :columns [:id :name]
+             :cardinality :one
+             :limit 100
+             :field-max 100})]
+      (is (= [:$parent-keys 1] params)))))
+
+
+(deftest auth-predicate-and-silent-masking-test
+  (let [u1 (UUID/fromString "11111111-1111-1111-1111-111111111111")]
+    (testing "static :role folds to TRUE/FALSE before SQL generation"
+      (is (= {:sql "TRUE" :params []}
+             (sql/compile-auth-pred [:or [:role :admin] [:self :id]]
+                                    {:roles #{:admin} :user-id u1}
+                                    {:table-alias :_t :col-types {:id :uuid}})))
+      (is (= {:sql "\"_t\".\"id\" = ?" :params [u1]}
+             (sql/compile-auth-pred [:or [:role :admin] [:self :id]]
+                                    {:roles #{:member} :user-id u1}
+                                    {:table-alias :_t :col-types {:id :uuid}})))
+      (is (= {:sql "FALSE" :params []}
+             (sql/compile-auth-pred [:self :id]
+                                    {:roles #{:member}}
+                                    {:table-alias :_t :col-types {:id :uuid}}))))
+
+    (testing "silent :mask compiles to CASE WHEN ... THEN col ELSE NULL END"
+      (let [[q & params]
+            (pg/compile-root-select
+              {:table :users
+               :pk :id
+               :pk-type :uuid
+               :columns [{:field :id :column :id :pg-type :uuid}
+                         {:field :email :column :email :pg-type :text
+                          :auth [:or [:role :admin] [:self :id]]
+                          :on-deny :mask}]
+               :ctx {:roles #{:member} :user-id u1}
+               :field-max 10})]
+        (is (str/includes? q "CASE WHEN \"_t\".\"id\" = ? THEN \"_t\".\"email\" ELSE NULL END AS \"email\""))
+        (is (= [u1 10] params))))
+
+    (testing ":fn predicate cannot be compiled to SQL and fails closed"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"cannot be compiled to SQL"
+            (sql/compile-auth-pred [:fn (fn [_ctx _rec] true)] {} {:table-alias :_t}))))))
+
+
+(deftest cursor-pagination-test
+  (let [u1 (UUID/fromString "11111111-1111-1111-1111-111111111111")
+        cursor (pg/encode-cursor {:v "2026-04-01T00:00:00Z" :pk u1})]
+    (is (= {:v "2026-04-01T00:00:00Z" :pk (str u1)}
+           (pg/decode-cursor cursor)))
+    (let [[q & params]
+          (pg/compile-root-select
+            {:table :posts
+             :pk :id
+             :pk-type :uuid
+             :columns [{:field :id :column :id :pg-type :uuid}
+                       {:field :created_at :column :created_at :pg-type :timestamptz}]
+             :sorts-spec {:created_at {:column :created_at :pg-type :timestamptz}}
+             :sort {:by :created_at :dir :desc}
+             :cursor cursor
+             :field-max 10})]
+      (is (str/includes? q "(\"_t\".\"created_at\" < ? OR (\"_t\".\"created_at\" = ? AND \"_t\".\"id\" > ?))"))
+      (is (= 4 (count params)))
+      (is (= u1 (nth params 2)))
+      (is (= 10 (nth params 3))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Malformed pagination cursor"
+          (pg/decode-cursor "!!!not-base64!!!")))))
+
+
+(deftest adapter-compile-and-plan-validation-test
+  (let [pg-adapter (pg/adapter)]
+    (testing "integrates with grafir.schema.core/compile-schema"
+      (let [compiled (schema/compile-schema
+                       {:adapters {:pg pg-adapter}
+                        :types {:Query {:fields {:users {:type [:list :User]
+                                                         :adapter :pg
+                                                         :pg/table :users
+                                                         :pg/filters {:name {:column :name :op :ilike}
+                                                                      :email {:column :email :op :=}}
+                                                         :pg/sorts {:name {:column :name}
+                                                                    :email {:column :email}}
+                                                         :pg/pagination #{:offset :cursor}}}}
+                                :User {:adapter :pg
+                                       :pg/table :users
+                                       :pg/pk :id
+                                       :pg/pk-type :uuid
+                                       :pg/row-authz [:= :tenant_id :ctx/tenant-id]
+                                       :fields {:id {:type [:non-null :ID] :pg/type :uuid}
+                                                :name {:type [:non-null :String] :pg/type :text}
+                                                :email {:type :String
+                                                        :pg/type :text
+                                                        :auth [:or [:role :admin] [:self :id]]
+                                                        :on-deny :mask}}}}})]
+        (is (= #{:email} (get-in compiled [:types :User :adapter-meta :pg/masked-fields])))
+        (is (= :users (get-in compiled [:types :User :adapter-meta :pg/table])))))
+
+    (testing "rejects :on-deny :mask on Non-Null field at compile time"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot use :on-deny :mask on Non-Null"
+            (adapter/compile-field pg-adapter :User :email
+                                   {:type [:non-null :String]
+                                    :on-deny :mask
+                                    :pg/type :text}
+                                   {}))))
+
+    (testing "rejects unknown PG type at compile time"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unsupported PostgreSQL type"
+            (adapter/compile-field pg-adapter :User :blob
+                                   {:type :String
+                                    :pg/type :bytea}
+                                   {}))))
+
+    (testing "plan-time rejection of filter, sort, and cursor over masked columns"
+      (let [field-ir {:adapter-meta {:pg/filters {:email_eq {:column :email :op :=}
+                                                  :name_eq {:column :name :op :=}}
+                                     :pg/sorts {:email {:column :email}
+                                                :name {:column :name}}
+                                     :pg/default-sort :email}}
+            auth-meta {:masked-fields #{:email}}]
+        (is (= :ok (adapter/validate-plan-field pg-adapter field-ir {:filter {:name_eq "Alice"}
+                                                                     :sort {:by :name :dir :asc}}
+                                                auth-meta)))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot filter on masked column"
+              (adapter/validate-plan-field pg-adapter field-ir {:filter {:email_eq "a@b.com"}} auth-meta)))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot sort on masked column"
+              (adapter/validate-plan-field pg-adapter field-ir {:sort {:by :email :dir :asc}} auth-meta)))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Cannot use cursor pagination over masked column"
+              (adapter/validate-plan-field pg-adapter field-ir {:cursor "abc"} auth-meta)))))
+
+    (testing "offline plan-step returns deterministic EDN plan step with zero DB connection"
+      (let [step (adapter/plan-step pg-adapter
+                                    {:step/id 1
+                                     :step/level 1
+                                     :step/depends-on [0]
+                                     :kind :child
+                                     :table :posts
+                                     :pk :id
+                                     :pk-type :uuid
+                                     :fk :author_id
+                                     :parent-key-field :id
+                                     :parent-key-type :uuid
+                                     :columns [{:field :id :column :id :pg-type :uuid}
+                                               {:field :title :column :title :pg-type :text}]
+                                     :field-max 5})]
+        (is (= :pg/batch-select (:step/kind step)))
+        (is (= :pg (:step/adapter step)))
+        (is (= {:id :uuid :title :text} (:pg/field-types step)))
+        (is (vector? (:pg/sql step)))
+        (is (str/includes? (first (:pg/sql step)) "CROSS JOIN LATERAL"))))))
