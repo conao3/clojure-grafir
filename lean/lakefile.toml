@@ -3,4 +3,4 @@ defaultTargets = ["Grafir"]
 
 [[lean_lib]]
 name = "Grafir"
-globs = ["Grafir.+"]
+globs = ["Grafir.*"]

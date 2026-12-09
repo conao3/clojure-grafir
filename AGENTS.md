@@ -25,9 +25,9 @@ Choose the internal structure, IR shapes, and where to use Lean proofs or Clojur
 
 | Function | Called from | Theorems | `#assay` |
 |---|---|---|---|
-| `Grafir.Cycle.hasCycle` | `grafir.kernel` (fragment & input-object validation) | `hasCycle_sound`, `hasCycle_complete`, `acyclic_bound` | `audit/Audit/Cycle.lean` |
-| `Grafir.Cost.costBound` | `grafir.kernel` (`grafir.plan`) | `costBound_sound`, `costBound_mono` | `audit/Audit/Cost.lean` |
-| `Grafir.Shaper.shape` | `grafir.kernel` (`grafir.exec`) | `shape_non_interference`, `shape_internal_pruned`, `shape_non_null_invariant`, `shape_bubbling`, `shape_error_recording` | `audit/Audit/Shaper.lean` |
+| `Grafir.Cycle.hasCycle`, `acyclicBound`, `step`, `reach` | `grafir.kernel` (fragment & input-object validation) | `hasCycle_sound`, `hasCycle_complete`, `hasCycle_exact`, `acyclic_bound`, `hasCycle_empty`, `hasCycle_self_loop`, `hasCycle_edge_back`, `hasCycle_no_edges` | `audit/Audit/Cycle.lean`: 15 mutants, 10 killed, 0 holes, 0 untested, 5 stillborn |
+| `Grafir.Cost.costBound`, `costWith` | `grafir.kernel` (`grafir.plan`) | `costBound_sound`, `costBound_attained`, `costBound_mono`, `costBound_ge_self`, `costBound_leaf` | `audit/Audit/Cost.lean`: 19 mutants, 13 killed, 0 holes, 0 untested, 6 stillborn |
+| `Grafir.Shaper.shape`, `nullAt`, `walk`, `mkNode` | `grafir.kernel` (`grafir.exec`) | `shape_non_interference`, `shape_internal_pruned`, `shape_non_null_invariant`, `shape_bubbling`, `shape_error_recording`, `shape_null_iff`, `shape_visible_iff`, `shape_children`, `shape_silentMask_no_error`, `shape_denyError_records_error`, `shape_non_null_records_error`, `shape_dataNull`, `shape_root_visible`, `shape_root_denied` | `audit/Audit/Shaper.lean`: 60 mutants, 41 killed, 0 holes, 0 untested, 6 timed out, 13 stillborn |
 
 ## Commands
 
