@@ -1,6 +1,6 @@
 GENERATED := modules/grafir/src/grafir/generated
 
-.PHONY: check check-fast check-generated check-lint check-clj audit generate format test-core test-pg test-oracle
+.PHONY: check check-fast check-generated check-lint check-clj audit generate format test-core test-pg test-oracle jar deploy
 
 check-fast:
 	nix fmt -- --ci
@@ -19,8 +19,8 @@ check-generated:
 	bash scripts/check-generated.sh
 
 check-lint:
-	clj-kondo --lint modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test
-	cljstyle check modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test
+	clj-kondo --lint build.clj modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test
+	cljstyle check build.clj modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test
 
 check-clj:
 	clojure -M:test --skip-meta :integration
@@ -32,6 +32,7 @@ test-pg:
 	bash scripts/run-pg-tests.sh
 
 test-oracle:
+	test -d test-oracle/node_modules || (cd test-oracle && npm ci)
 	node test-oracle/run.mjs
 
 audit:
@@ -39,4 +40,10 @@ audit:
 
 format:
 	nix fmt
-	cljstyle fix modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test
+	cljstyle fix build.clj modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test
+
+jar:
+	clojure -T:build jar
+
+deploy:
+	clojure -T:build deploy

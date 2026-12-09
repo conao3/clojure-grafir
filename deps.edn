@@ -16,4 +16,16 @@
                          org.clojure/test.check {:mvn/version "1.1.3"}}
             :main-opts ["-m" "kaocha.runner" "--focus" "grafir-pg"]}
   :oracle {:replace-deps {io.github.conao3/grafir {:local/root "modules/grafir"}}
-           :extra-paths ["test-oracle"]}}}
+           :extra-paths ["test-oracle"]}
+  :build {:deps {io.github.clojure/tools.build {:git/tag "v0.10.14" :git/sha "1176afd"}
+                 slipset/deps-deploy {:mvn/version "0.2.5"}}
+          :ns-default build
+          :build/project {:version "0.1.0"
+                          :url "https://github.com/conao3/clojure-grafir"
+                          :license "Apache-2.0"
+                          :artifacts [{:lib io.github.conao3/grafir
+                                       :dir "modules/grafir"
+                                       :description "Inspectable Plan-IR GraphQL engine for JVM Clojure with a Lean 4 verified kernel."}
+                                      {:lib io.github.conao3/grafir-pg
+                                       :dir "modules/grafir-pg"
+                                       :description "PostgreSQL read-query batch SQL adapter for Grafir."}]}}}}
