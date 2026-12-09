@@ -1,0 +1,70 @@
+(ns grafir.core
+  "Public API facade for Grafir, a JVM Clojure GraphQL engine with
+   inspectable EDN execution plans, fail-closed authorization, per-level
+   batching, and Lean-verified response shaping."
+  (:require
+    [grafir.exec :as exec]
+    [grafir.gql.sdl-printer :as sdl-printer]
+    [grafir.http :as http]
+    [grafir.plan :as plan]
+    [grafir.schema.core :as schema-core]))
+
+
+(defn compile-schema
+  "Compiles and validates a native Clojure EDN schema definition."
+  [schema-def]
+  (schema-core/compile-schema schema-def))
+
+
+(defn compile-sdl
+  "Compiles a GraphQL SDL source string with optional Clojure bindings
+   (:resolvers, :batch-resolvers, :auth, :scalars, :adapters, etc.)."
+  ([sdl-source]
+   (compile-sdl sdl-source {}))
+  ([sdl-source bindings]
+   (let [f (requiring-resolve 'grafir.schema.sdl/compile-sdl)]
+     (f sdl-source bindings))))
+
+
+(defn print-sdl
+  "Prints a compiled Grafir schema back to deterministic GraphQL SDL."
+  [compiled-schema]
+  (sdl-printer/print-schema compiled-schema))
+
+
+(defn explain
+  "Pure, deterministic, zero-I/O query planner returning an EDN Plan IR map."
+  ([compiled-schema query]
+   (plan/explain compiled-schema query))
+  ([compiled-schema query opts]
+   (plan/explain compiled-schema query opts)))
+
+
+(defn execute
+  "Executes a GraphQL query string, parsed AST, trusted document entry, or
+   pre-compiled Plan IR against compiled-schema."
+  ([compiled-schema query]
+   (exec/execute compiled-schema query))
+  ([compiled-schema query opts]
+   (exec/execute compiled-schema query opts)))
+
+
+(defn trusted-store
+  "Builds an immutable Trusted Documents store indexed by doc-id and SHA-256 hash."
+  [compiled-schema docs-map]
+  (plan/trusted-store compiled-schema docs-map))
+
+
+(defn ring-handler
+  "Creates a Ring-compatible GraphQL-over-HTTP handler."
+  [opts]
+  (http/ring-handler opts))
+
+
+(defn wrap-plan
+  "Creates Ring middleware that computes and attaches :grafir/plan and
+   :grafir/cost-bound to the request map before execution."
+  ([schema]
+   (http/wrap-plan schema))
+  ([schema opts]
+   (http/wrap-plan schema opts)))
