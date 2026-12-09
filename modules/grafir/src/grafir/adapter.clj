@@ -1,0 +1,106 @@
+(ns grafir.adapter
+  "Public data-source adapter protocol and invocation helpers.
+
+   External adapters (such as grafir-pg) implement DataSourceAdapter to attach
+   schema metadata, validate plan fields, produce offline EDN plan steps, and
+   execute batched data fetches without coupling grafir core to any database
+   driver.")
+
+
+(defprotocol DataSourceAdapter
+  "Extension contract for external data-source adapters."
+
+  (compile-type
+    [adapter type-name type-def schema-opts]
+    "Validate and enrich a type definition at schema compile time.
+     Returns adapter-specific metadata to attach to the compiled type.")
+
+  (compile-field
+    [adapter type-name field-name field-def schema-opts]
+    "Validate and enrich a field definition at schema compile time.
+     Returns adapter-specific metadata to attach to the compiled field.")
+
+  (validate-plan-field
+    [adapter field-ir args auth-meta]
+    "Validate a field selection at query plan time (for example, rejecting
+     filter or sort arguments over masked columns). Throws ex-info on failure.")
+
+  (plan-step
+    [adapter step-ctx]
+    "Produce a pure, deterministic EDN plan step map for offline plan
+     inspection without performing I/O.")
+
+  (execute-step
+    [adapter exec-ctx step parent-rows]
+    "Execute a planned step for parent-rows and return raw rows/values."))
+
+
+(defn adapter?
+  "Returns true if x satisfies the DataSourceAdapter protocol."
+  [x]
+  (satisfies? DataSourceAdapter x))
+
+
+(defn- adapters-map
+  [schema-or-adapters]
+  (if (and (map? schema-or-adapters) (contains? schema-or-adapters :adapters))
+    (:adapters schema-or-adapters)
+    schema-or-adapters))
+
+
+(defn get-adapter
+  "Looks up adapter-key in a compiled schema or adapters map. Returns nil if absent."
+  [schema-or-adapters adapter-key]
+  (get (adapters-map schema-or-adapters) adapter-key))
+
+
+(defn require-adapter
+  "Looks up adapter-key in a compiled schema or adapters map.
+   Throws ex-info if the adapter is not registered or does not satisfy
+   DataSourceAdapter."
+  [schema-or-adapters adapter-key]
+  (let [adapter (get-adapter schema-or-adapters adapter-key)]
+    (when-not adapter
+      (throw (ex-info (str "Unknown data-source adapter: " adapter-key)
+                      {:grafir/error :unknown-adapter
+                       :adapter adapter-key})))
+    (when-not (adapter? adapter)
+      (throw (ex-info (str "Registered adapter does not implement DataSourceAdapter: " adapter-key)
+                      {:grafir/error :invalid-adapter
+                       :adapter adapter-key})))
+    adapter))
+
+
+(defn invoke-compile-type
+  "Resolves adapter-key and invokes compile-type."
+  [schema-or-adapters adapter-key type-name type-def schema-opts]
+  (let [adapter (require-adapter schema-or-adapters adapter-key)]
+    (compile-type adapter type-name type-def schema-opts)))
+
+
+(defn invoke-compile-field
+  "Resolves adapter-key and invokes compile-field."
+  [schema-or-adapters adapter-key type-name field-name field-def schema-opts]
+  (let [adapter (require-adapter schema-or-adapters adapter-key)]
+    (compile-field adapter type-name field-name field-def schema-opts)))
+
+
+(defn invoke-validate-plan-field
+  "Resolves adapter-key and invokes validate-plan-field."
+  [schema-or-adapters adapter-key field-ir args auth-meta]
+  (let [adapter (require-adapter schema-or-adapters adapter-key)]
+    (validate-plan-field adapter field-ir args auth-meta)))
+
+
+(defn invoke-plan-step
+  "Resolves adapter-key and invokes plan-step."
+  [schema-or-adapters adapter-key step-ctx]
+  (let [adapter (require-adapter schema-or-adapters adapter-key)]
+    (plan-step adapter step-ctx)))
+
+
+(defn invoke-execute-step
+  "Resolves adapter-key and invokes execute-step."
+  [schema-or-adapters adapter-key exec-ctx step parent-rows]
+  (let [adapter (require-adapter schema-or-adapters adapter-key)]
+    (execute-step adapter exec-ctx step parent-rows)))
