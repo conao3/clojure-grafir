@@ -155,9 +155,9 @@
                :fields {:id {:type [:non-null :ID] :pg/type :uuid}
                         :title {:type [:non-null :String] :pg/type :text}
                         :status {:type [:non-null :String] :pg/type :text}
-                        :views {:type [:non-null :Int]
-                                :pg/column :view_count
-                                :pg/type :int4}
+                        :viewCount {:type [:non-null :Int]
+                                    :pg/column :view_count
+                                    :pg/type :int4}
                         :tags {:type [:non-null [:list [:non-null :Tag]]]
                                :max 10
                                :pg/join {:through :post_tags
@@ -245,8 +245,8 @@
                :fields {:id {:type [:non-null :ID]}
                         :title {:type [:non-null :String]}
                         :status {:type [:non-null :String]}
-                        :views {:type [:non-null :Int]
-                                :resolve (fn [_ _ p] (:view_count p))}
+                        :viewCount {:type [:non-null :Int]
+                                    :resolve (fn [_ _ p] (:view_count p))}
                         :tags {:type [:non-null [:list [:non-null :Tag]]]
                                :max 10
                                :args {:limit {:type :Int}}
@@ -404,7 +404,7 @@
                         id
                         title
                         status
-                        views
+                        viewCount
                       }
                     }
                   }"
@@ -434,7 +434,7 @@
                                        :posts [{:id (str new-pid)
                                                 :title "Dave Uncommitted Post"
                                                 :status "published"
-                                                :views 1}]}}}
+                                                :viewCount 1}]}}}
                                     res))
                              (is (= #{"Alice" "Bob"}
                                     (set (map :name (get-in outside [:data :users])))))
@@ -446,7 +446,7 @@
         mem-schema (make-in-memory-schema)
         scenarios [{:label "acme member (self email visible, other masked, Top-2 posts & tags)"
                     :ctx {:ctx/tenant-id "acme" :roles #{:member} :user-id u-bob}
-                    :query "{ users { id name email aiSummary posts(limit: 2) { id title status views tags(limit: 2) { id name } } } }"}
+                    :query "{ users { id name email aiSummary posts(limit: 2) { id title status viewCount tags(limit: 2) { id name } } } }"}
                    {:label "acme admin (all emails visible, Top-3 posts & tags)"
                     :ctx {:ctx/tenant-id "acme" :roles #{:admin} :user-id u-alice}
                     :query "{ users { id name email aiSummary posts(limit: 3) { id title tags(limit: 3) { id name } } } }"}

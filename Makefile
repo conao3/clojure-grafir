@@ -23,6 +23,7 @@ check-lint:
 	cljstyle check build.clj modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test
 
 check-clj:
+	clojure -M:test-core
 	clojure -M:test --skip-meta :integration
 
 test-core:

@@ -35,21 +35,34 @@ Returns an immutable Plan IR EDN map without opening a database connection:
 ```clojure
 {:plan/version    1
  :plan/operation  {:type :query :name "ListUsers"}
- :plan/cost-bound 41
+ :plan/cost-bound 42
+ :plan/depth      2
  :plan/auth       {:status :allowed
-                   :predicates [{:path [:users :email]
+                   :predicates [{:path ["users" "email"]
+                                 :type :User
+                                 :field :email
                                  :rule [:or [:role :admin] [:self :id]]
-                                 :on-deny :mask}]}
+                                 :on-deny :mask
+                                 :static :dynamic}]}
  :plan/steps      [{:step/id      0
-                    :step/kind    :pg/batch-select
+                    :step/kind    :pg/root-select
                     :step/level   0
-                    :step/table   :users
-                    :step/columns [:id :email]
-                    :step/sql     ["SELECT \"id\", CASE WHEN \"id\" = ? THEN \"email\" ELSE NULL END AS \"email\" FROM \"users\" ORDER BY \"id\" ASC LIMIT ?"
+                    :step/adapter :pg
+                    :pg/table     :users
+                    :pg/sql       ["SELECT \"_t\".\"id\" AS \"id\", CASE WHEN \"_t\".\"id\" = ? THEN \"_t\".\"email\" ELSE NULL END AS \"email\" FROM \"users\" AS \"_t\" ORDER BY \"_t\".\"id\" ASC LIMIT ?"
                                    "u-42" 20]}]
  :plan/shape      {:root :Query
-                   :fields [{:name :users :step 0 :fields [:id :email]}]}}
+                   :fields [{:field-name :users :step/id 0 :children [...]}]}}
 ```
+
+## Installation (`deps.edn`)
+
+```clojure
+{:deps {io.github.conao3/grafir    {:mvn/version "0.1.0"}
+        io.github.conao3/grafir-pg {:mvn/version "0.1.0"}}}
+```
+
+Include only `io.github.conao3/grafir` if you do not need PostgreSQL integration.
 
 ## Packages
 

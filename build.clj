@@ -93,7 +93,8 @@
 
 
 (def ^:private version-sites
-  [[root-deps-file #"(:version \")([0-9]+\.[0-9]+\.[0-9]+)(\")"]])
+  [[root-deps-file #"(:version \")([0-9]+\.[0-9]+\.[0-9]+)(\")"]
+   ["README.md" #"(io\.github\.conao3/grafir(?:-pg)?\s+\{:mvn/version \")([0-9]+\.[0-9]+\.[0-9]+)(\"\})"]])
 
 
 (defn- next-version
