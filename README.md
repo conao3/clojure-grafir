@@ -58,8 +58,8 @@ Returns an immutable Plan IR EDN map without opening a database connection:
 ## Installation (`deps.edn`)
 
 ```clojure
-{:deps {io.github.conao3/grafir    {:mvn/version "0.1.0"}
-        io.github.conao3/grafir-pg {:mvn/version "0.1.0"}}}
+{:deps {io.github.conao3/grafir    {:mvn/version "0.1.1"}
+        io.github.conao3/grafir-pg {:mvn/version "0.1.1"}}}
 ```
 
 Include only `io.github.conao3/grafir` if you do not need PostgreSQL integration.
