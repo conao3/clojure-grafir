@@ -79,6 +79,11 @@ const articlesData = {
   },
 };
 
+const petsData = [
+  { __typename: 'Dog', name: 'Rex', ownerId: 'u-alice' },
+  { __typename: 'Cat', name: 'Mittens', ownerId: 'u-bob' },
+];
+
 let mutationCounter = 0;
 
 const DateScalar = new GraphQLScalarType({
@@ -182,6 +187,38 @@ const SearchResultUnion = new GraphQLUnionType({
   types: [UserType, ArticleType],
 });
 
+const PetInterface = new GraphQLInterfaceType({
+  name: 'Pet',
+  fields: () => ({
+    name: { type: new GraphQLNonNull(GraphQLString) },
+    owner: { type: new GraphQLNonNull(UserType) },
+  }),
+});
+
+const DogType = new GraphQLObjectType({
+  name: 'Dog',
+  interfaces: [PetInterface],
+  fields: () => ({
+    name: { type: new GraphQLNonNull(GraphQLString) },
+    owner: {
+      type: new GraphQLNonNull(UserType),
+      resolve: (p) => usersData[p.ownerId],
+    },
+  }),
+});
+
+const CatType = new GraphQLObjectType({
+  name: 'Cat',
+  interfaces: [PetInterface],
+  fields: () => ({
+    name: { type: new GraphQLNonNull(GraphQLString) },
+    owner: {
+      type: new GraphQLNonNull(UserType),
+      resolve: (p) => usersData[p.ownerId],
+    },
+  }),
+});
+
 const UserFilterInput = new GraphQLInputObjectType({
   name: 'UserFilter',
   fields: {
@@ -268,6 +305,10 @@ const QueryType = new GraphQLObjectType({
       args: { id: { type: new GraphQLNonNull(GraphQLID) } },
       resolve: (_, { id }) => usersData[String(id)] ?? articlesData[String(id)] ?? null,
     },
+    pets: {
+      type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(PetInterface))),
+      resolve: () => petsData,
+    },
     ping: {
       type: new GraphQLNonNull(GraphQLString),
       resolve: () => 'pong',
@@ -336,6 +377,7 @@ const MutationType = new GraphQLObjectType({
 const schema = new GraphQLSchema({
   query: QueryType,
   mutation: MutationType,
+  types: [DogType, CatType],
 });
 
 const testCases = [
@@ -642,6 +684,16 @@ const testCases = [
     kind: 'exec',
     query:
       '{ zebra: ping mango: ping alpha: ping delta: ping echo: ping bravo: ping kilo: ping juliet: ping hotel: ping foxtrot: ping }',
+  },
+  {
+    id: 'exec-nested-fragment-type-conditions',
+    kind: 'exec',
+    query: '{ pets { ... on Dog { ...PetName } } } fragment PetName on Pet { name }',
+  },
+  {
+    id: 'exec-merge-fields-across-type-conditions',
+    kind: 'exec',
+    query: '{ pets { owner { id } ... on Dog { owner { name } } } }',
   },
 ];
 
