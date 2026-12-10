@@ -61,6 +61,11 @@
           :tags ["graphql" "clojure"]}})
 
 
+(def ^:private pets-data
+  [{:__typename "Dog" :name "Rex" :owner-id "u-alice"}
+   {:__typename "Cat" :name "Mittens" :owner-id "u-bob"}])
+
+
 (defn- build-schema
   [mutation-counter]
   (grafir/compile-schema
@@ -135,6 +140,27 @@
       {:kind :union
        :members [:User :Article]}
 
+      :Pet
+      {:kind :interface
+       :fields {:name {:type [:non-null :String]}
+                :owner {:type [:non-null :User]}}}
+
+      :Dog
+      {:kind :object
+       :interfaces [:Pet]
+       :fields {:name {:type [:non-null :String]}
+                :owner {:type [:non-null :User]
+                        :resolve (fn [_ _ p]
+                                   (get users-data (:owner-id p)))}}}
+
+      :Cat
+      {:kind :object
+       :interfaces [:Pet]
+       :fields {:name {:type [:non-null :String]}
+                :owner {:type [:non-null :User]
+                        :resolve (fn [_ _ p]
+                                   (get users-data (:owner-id p)))}}}
+
       :UserFilter
       {:kind :input-object
        :fields {:role {:type :Role}
@@ -158,6 +184,8 @@
        :fields
        {:ping {:type [:non-null :String]
                :resolve (fn [_ _ _] "pong")}
+        :pets {:type [:non-null [:list [:non-null :Pet]]]
+               :resolve (fn [_ _ _] pets-data)}
         :user {:type :User
                :args {:id {:type [:non-null :ID]}}
                :resolve (fn [_ {:keys [id]} _]

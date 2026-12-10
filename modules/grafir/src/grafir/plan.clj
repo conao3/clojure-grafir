@@ -165,6 +165,18 @@
           false))))
 
 
+(defn- type-conditions-overlap?
+  "Returns true if at least one concrete object type in all-types matches
+   parent-type-kw and every condition in conds."
+  [all-types parent-type-kw conds]
+  (boolean
+    (some (fn [[tk tdef]]
+            (and (= :object (:kind tdef))
+                 (type-matches-condition? all-types tk parent-type-kw)
+                 (every? #(type-matches-condition? all-types tk %) conds)))
+          all-types)))
+
+
 (defn- collect-selections
   "Collects and merges selections from sel-set against parent-type-kw,
    evaluating @skip / @include and flattening fragment spreads."
@@ -172,7 +184,7 @@
   (let [parent-def (get all-types parent-type-kw)
         parent-concrete? (= :object (:kind parent-def))]
     (letfn [(walk
-              [acc ss type-cond visited]
+              [acc ss type-conds visited]
               (if-not ss
                 acc
                 (reduce
@@ -183,25 +195,28 @@
                         :field
                         (let [rname (or (:alias sel) (:name sel))
                               rkey (keyword rname)
-                              eff-type (or type-cond parent-type-kw)
+                              eff-type (or (peek type-conds) parent-type-kw)
                               fdef (lookup-field-def compiled-schema all-types eff-type (:name sel))]
                           (if-not fdef
                             acc
-                            (let [entry {:response-key rkey
+                            (let [conds (when (and (not parent-concrete?) (seq type-conds))
+                                          type-conds)
+                                  entry {:response-key rkey
                                          :response-name rname
                                          :field-name (keyword (:name sel))
                                          :parent-type eff-type
-                                         :type-condition (when-not parent-concrete? type-cond)
+                                         :type-condition (when conds (peek conds))
+                                         :type-conditions conds
                                          :field-def fdef
                                          :args (coerce-field-args compiled-schema fdef (:arguments sel) coerced-vars)
                                          :selection-sets (if (:selection-set sel)
                                                            [(:selection-set sel)]
                                                            [])}
                                   ;; Merge key: for concrete parent, merge by response-key;
-                                  ;; for abstract parent, merge by [response-key type-condition]
+                                  ;; for abstract parent, merge by [response-key type-conditions]
                                   mkey (if parent-concrete?
                                          rkey
-                                         [rkey (when-not parent-concrete? type-cond)])]
+                                         [rkey conds])]
                               (if-let [idx (get (:index acc) mkey)]
                                 (update-in acc [:items idx :selection-sets] into (:selection-sets entry))
                                 (-> acc
@@ -210,26 +225,45 @@
 
                         :inline-fragment
                         (let [tc (some-> (:type-condition sel) keyword)
-                              next-cond (or tc type-cond)]
-                          (if (and parent-concrete? tc (not (type-matches-condition? all-types parent-type-kw tc)))
+                              next-conds (if tc
+                                           (if (some #(= % tc) type-conds)
+                                             type-conds
+                                             (conj type-conds tc))
+                                           type-conds)]
+                          (cond
+                            (and parent-concrete? tc (not (type-matches-condition? all-types parent-type-kw tc)))
                             acc
-                            (walk acc (:selection-set sel) next-cond visited)))
+
+                            (and (not parent-concrete?) tc (not (type-conditions-overlap? all-types parent-type-kw next-conds)))
+                            acc
+
+                            :else
+                            (walk acc (:selection-set sel) next-conds visited)))
 
                         :fragment-spread
                         (let [fname (:name sel)]
                           (if (contains? visited fname)
                             acc
                             (if-let [frag (get fragments fname)]
-                              (let [tc (keyword (:type-condition frag))]
-                                (if (and parent-concrete? (not (type-matches-condition? all-types parent-type-kw tc)))
+                              (let [tc (keyword (:type-condition frag))
+                                    next-conds (if (some #(= % tc) type-conds)
+                                                 type-conds
+                                                 (conj type-conds tc))]
+                                (cond
+                                  (and parent-concrete? (not (type-matches-condition? all-types parent-type-kw tc)))
                                   acc
-                                  (walk acc (:selection-set frag) tc (conj visited fname))))
+
+                                  (and (not parent-concrete?) (not (type-conditions-overlap? all-types parent-type-kw next-conds)))
+                                  acc
+
+                                  :else
+                                  (walk acc (:selection-set frag) next-conds (conj visited fname))))
                               acc)))
 
                         acc)))
                   acc
                   (:selections ss))))]
-      (:items (walk {:items [] :index {}} sel-set nil #{})))))
+      (:items (walk {:items [] :index {}} sel-set [] #{})))))
 
 
 ;; ---------------------------------------------------------------------------
@@ -377,7 +411,7 @@
         (when-not (contains? explicit-field-names rk)
           (vswap! extra-requires conj rk))))
 
-    (doseq [{:keys [response-key response-name field-name parent-type type-condition field-def args selection-sets]} merged-sels]
+    (doseq [{:keys [response-key response-name field-name parent-type type-condition type-conditions field-def args selection-sets]} merged-sels]
       (let [field-path (conj path-prefix response-name)
             field-type (:type field-def)
             named-type (schema/unwrap-type field-type)
@@ -579,6 +613,7 @@
                                     :static-auth static-auth
                                     :args args}
                              (some? type-condition) (assoc :type-condition type-condition)
+                             (seq type-conditions) (assoc :type-conditions type-conditions)
                              (some? step-id) (assoc :step/id step-id)
                              (:meta-field? field-def) (assoc :meta-field? true)
                              (seq sub-shape-fields) (assoc :children sub-shape-fields))
