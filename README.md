@@ -1,3 +1,29 @@
+<p align="center">
+  <img src="docs/assets/banner.png" alt="Grafir: Inspectable Plan-IR GraphQL engine for JVM Clojure with a Lean 4 verified kernel" width="880">
+</p>
+
+<p align="center"><strong>Inspectable Plan-IR GraphQL engine for JVM Clojure with a Lean 4 verified kernel</strong></p>
+
+<p align="center">
+  <a href="https://clojars.org/io.github.conao3/grafir"><img src="https://img.shields.io/clojars/v/io.github.conao3/grafir.svg" alt="Clojars"></a>
+  <a href="https://github.com/conao3/clojure-grafir/releases"><img src="https://img.shields.io/github/v/release/conao3/clojure-grafir" alt="GitHub Release"></a>
+  <a href="https://github.com/conao3/clojure-grafir/actions/workflows/ci.yml"><img src="https://github.com/conao3/clojure-grafir/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/clojure-grafir" alt="License: Apache-2.0"></a>
+  <a href="modules/grafir/deps.edn"><img src="https://img.shields.io/badge/Clojure-1.12.8-5881D8" alt="Clojure 1.12.8"></a>
+  <a href="lean/lean-toolchain"><img src="https://img.shields.io/badge/Lean-v4.35.0-blue" alt="Lean v4.35.0"></a>
+  <a href="https://github.com/conao3/clojure-grafir/stargazers"><img src="https://img.shields.io/github/stars/conao3/clojure-grafir?style=flat" alt="GitHub stars"></a>
+</p>
+
+<p align="center">
+  <a href="#quick-example">Quick Example</a> |
+  <a href="#installation-depsedn">Installation</a> |
+  <a href="#packages">Packages</a> |
+  <a href="#verification-and-trusted-computing-base">Verification</a> |
+  <a href="#documentation">Documentation</a> |
+  <a href="#development">Development</a> |
+  <a href="#license">License</a>
+</p>
+
 # Grafir
 
 Grafir is an open-source GraphQL engine for JVM Clojure (`io.github.conao3/grafir` and `io.github.conao3/grafir-pg`). It compiles GraphQL operations into inspectable EDN execution plans before performing any I/O and executes them through a Lean 4 verified decision kernel compiled to Clojure via `leanfran`.
@@ -62,7 +88,7 @@ Returns an immutable Plan IR EDN map without opening a database connection:
         io.github.conao3/grafir-pg {:mvn/version "0.1.2"}}}
 ```
 
-Include only `io.github.conao3/grafir` if you do not need PostgreSQL integration.
+Include only `io.github.conao3/grafir` if you don't need PostgreSQL integration.
 
 ## Packages
 
