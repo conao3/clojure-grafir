@@ -130,6 +130,23 @@
         path))
 
 
+(defn- build-ordered-object
+  [response-keys lift children]
+  (if (empty? children)
+    {}
+    (let [{:keys [order vals]}
+          (reduce (fn [{:keys [order vals] :as acc} c]
+                    (let [k (nth response-keys c)
+                          v (lift c)]
+                      (if (contains? vals k)
+                        (assoc-in acc [:vals k] v)
+                        {:order (conj order k)
+                         :vals (assoc vals k v)})))
+                  {:order [] :vals {}}
+                  children)]
+      (apply array-map (mapcat (fn [k] [k (get vals k)]) order)))))
+
+
 (defn- lift-data
   [{:keys [kinds values] response-keys :keys} nodes idx]
   (letfn [(lift
@@ -137,7 +154,7 @@
             (let [{:keys [is-null val-tag children]} (nth nodes i)]
               (when-not is-null
                 (case (nth kinds i)
-                  :object (into {} (map (fn [c] [(nth response-keys c) (lift c)])) children)
+                  :object (build-ordered-object response-keys lift children)
                   :list (mapv lift children)
                   :leaf (nth values (dec val-tag))))))]
     (lift idx)))
