@@ -165,71 +165,99 @@
           false))))
 
 
+(defn- check-deadline!
+  [deadline-ns]
+  (when (Thread/interrupted)
+    (throw (ex-info "Execution cancelled"
+                    {:grafir/error-kind :cancelled
+                     :grafir/public? true
+                     :extensions {:code "CANCELLED"}})))
+  (when (and deadline-ns (> (System/nanoTime) (long deadline-ns)))
+    (throw (ex-info "Execution timed out"
+                    {:grafir/error-kind :timeout
+                     :grafir/public? true
+                     :extensions {:code "TIMEOUT"}}))))
+
+
 (defn- collect-selections
   "Collects and merges selections from sel-set against parent-type-kw,
    evaluating @skip / @include and flattening fragment spreads."
-  [compiled-schema all-types fragments parent-type-kw sel-set coerced-vars]
-  (let [parent-def (get all-types parent-type-kw)
-        parent-concrete? (= :object (:kind parent-def))]
-    (letfn [(walk
-              [acc ss type-cond visited]
-              (if-not ss
-                acc
-                (reduce
-                  (fn [acc sel]
-                    (if-not (should-include-node? compiled-schema sel coerced-vars)
-                      acc
-                      (case (:kind sel)
-                        :field
-                        (let [rname (or (:alias sel) (:name sel))
-                              rkey (keyword rname)
-                              eff-type (or type-cond parent-type-kw)
-                              fdef (lookup-field-def compiled-schema all-types eff-type (:name sel))]
-                          (if-not fdef
-                            acc
-                            (let [entry {:response-key rkey
-                                         :response-name rname
-                                         :field-name (keyword (:name sel))
-                                         :parent-type eff-type
-                                         :type-condition (when-not parent-concrete? type-cond)
-                                         :field-def fdef
-                                         :args (coerce-field-args compiled-schema fdef (:arguments sel) coerced-vars)
-                                         :selection-sets (if (:selection-set sel)
-                                                           [(:selection-set sel)]
-                                                           [])}
-                                  ;; Merge key: for concrete parent, merge by response-key;
-                                  ;; for abstract parent, merge by [response-key type-condition]
-                                  mkey (if parent-concrete?
-                                         rkey
-                                         [rkey (when-not parent-concrete? type-cond)])]
-                              (if-let [idx (get (:index acc) mkey)]
-                                (update-in acc [:items idx :selection-sets] into (:selection-sets entry))
-                                (-> acc
-                                    (update :items conj entry)
-                                    (assoc-in [:index mkey] (count (:items acc))))))))
+  ([compiled-schema all-types fragments parent-type-kw sel-set coerced-vars]
+   (collect-selections compiled-schema all-types fragments parent-type-kw sel-set coerced-vars nil))
+  ([compiled-schema all-types fragments parent-type-kw sel-set coerced-vars deadline-ns]
+   (let [parent-def (get all-types parent-type-kw)
+         parent-concrete? (= :object (:kind parent-def))
+         seen-frags (volatile! #{})]
+     (letfn [(walk
+               [acc ss type-cond visited]
+               (check-deadline! deadline-ns)
+               (if-not ss
+                 acc
+                 (reduce
+                   (fn [acc sel]
+                     (check-deadline! deadline-ns)
+                     (if-not (should-include-node? compiled-schema sel coerced-vars)
+                       acc
+                       (case (:kind sel)
+                         :field
+                         (let [rname (or (:alias sel) (:name sel))
+                               rkey (keyword rname)
+                               eff-type (or type-cond parent-type-kw)
+                               fdef (lookup-field-def compiled-schema all-types eff-type (:name sel))]
+                           (if-not fdef
+                             acc
+                             (let [entry {:response-key rkey
+                                          :response-name rname
+                                          :field-name (keyword (:name sel))
+                                          :parent-type eff-type
+                                          :type-condition (when-not parent-concrete? type-cond)
+                                          :field-def fdef
+                                          :args (coerce-field-args compiled-schema fdef (:arguments sel) coerced-vars)
+                                          :selection-sets (if (:selection-set sel)
+                                                            [(:selection-set sel)]
+                                                            [])}
+                                   ;; Merge key: for concrete parent, merge by response-key;
+                                   ;; for abstract parent, merge by [response-key type-condition]
+                                   mkey (if parent-concrete?
+                                          rkey
+                                          [rkey (when-not parent-concrete? type-cond)])]
+                               (if-let [idx (get (:index acc) mkey)]
+                                 (update-in acc [:items idx :selection-sets] into (:selection-sets entry))
+                                 (-> acc
+                                     (update :items conj entry)
+                                     (assoc-in [:index mkey] (count (:items acc))))))))
 
-                        :inline-fragment
-                        (let [tc (some-> (:type-condition sel) keyword)
-                              next-cond (or tc type-cond)]
-                          (if (and parent-concrete? tc (not (type-matches-condition? all-types parent-type-kw tc)))
-                            acc
-                            (walk acc (:selection-set sel) next-cond visited)))
+                         :inline-fragment
+                         (let [tc (some-> (:type-condition sel) keyword)
+                               next-cond (or tc type-cond)]
+                           (if (and parent-concrete? tc (not (type-matches-condition? all-types parent-type-kw tc)))
+                             acc
+                             (walk acc (:selection-set sel) next-cond visited)))
 
-                        :fragment-spread
-                        (let [fname (:name sel)]
-                          (if (contains? visited fname)
-                            acc
-                            (if-let [frag (get fragments fname)]
-                              (let [tc (keyword (:type-condition frag))]
-                                (if (and parent-concrete? (not (type-matches-condition? all-types parent-type-kw tc)))
-                                  acc
-                                  (walk acc (:selection-set frag) tc (conj visited fname))))
-                              acc)))
+                         :fragment-spread
+                         (let [fname (:name sel)]
+                           (if (contains? visited fname)
+                             acc
+                             (if-let [frag (get fragments fname)]
+                               (let [tc (keyword (:type-condition frag))
+                                     cache-key [fname type-cond]]
+                                 (cond
+                                   (and parent-concrete? (not (type-matches-condition? all-types parent-type-kw tc)))
+                                   acc
 
-                        acc)))
-                  acc
-                  (:selections ss))))]
-      (:items (walk {:items [] :index {}} sel-set nil #{})))))
+                                   (contains? @seen-frags cache-key)
+                                   acc
+
+                                   :else
+                                   (do
+                                     (vswap! seen-frags conj cache-key)
+                                     (walk acc (:selection-set frag) tc (conj visited fname)))))
+                               acc)))
+
+                         acc)))
+                   acc
+                   (:selections ss))))]
+       (:items (walk {:items [] :index {}} sel-set nil #{}))))))
 
 
 ;; ---------------------------------------------------------------------------
@@ -378,6 +406,7 @@
           (vswap! extra-requires conj rk))))
 
     (doseq [{:keys [response-key response-name field-name parent-type type-condition field-def args selection-sets]} merged-sels]
+      (check-deadline! (:deadline-ns pstate))
       (let [field-path (conj path-prefix response-name)
             field-type (:type field-def)
             named-type (schema/unwrap-type field-type)
@@ -435,7 +464,7 @@
                                   (contains? #{:object :interface :union} (:kind target-type-def)))
                          (let [combined-ss {:kind :selection-set
                                             :selections (vec (mapcat :selections selection-sets))}
-                               sub-sels (collect-selections (:coerce-schema pstate) all-types fragments named-type combined-ss (:coerced-vars pstate))]
+                               sub-sels (collect-selections (:coerce-schema pstate) all-types fragments named-type combined-ss (:coerced-vars pstate) (:deadline-ns pstate))]
                            (plan-selection-set pstate named-type sub-sels field-depth
                                                (or step-id parent-step-id) field-path)))
               ;; Inject any parent keys required by child adapter steps into sub-plan's shape fields
@@ -627,7 +656,11 @@
   ([compiled-schema query-or-ast]
    (explain compiled-schema query-or-ast nil))
   ([compiled-schema query-or-ast opts]
-   (let [{:keys [variables operation-name ctx limits max-cost]} opts
+   (let [{:keys [variables operation-name ctx limits max-cost deadline-ns timeout-ms]} opts
+         eff-deadline (or deadline-ns
+                          (when (some? timeout-ms)
+                            (+ (System/nanoTime) (* (long timeout-ms) 1000000))))
+         _ (check-deadline! eff-deadline)
          trusted? (and (map? query-or-ast) (contains? query-or-ast :trusted/id))
          doc (cond
                trusted? (:ast query-or-ast)
@@ -637,12 +670,15 @@
                                      {:grafir/error-kind :syntax
                                       :grafir/public? true})))
          _ (when-not trusted?
-             (let [val-errors (validate/validate-document compiled-schema doc limits)]
+             (let [val-opts (cond-> (or limits {})
+                              eff-deadline (assoc :deadline-ns eff-deadline))
+                   val-errors (validate/validate-document compiled-schema doc val-opts)]
                (when (seq val-errors)
                  (throw (ex-info "GraphQL document validation failed"
                                  {:grafir/error-kind :validation
                                   :grafir/public? true
                                   :errors val-errors})))))
+         _ (check-deadline! eff-deadline)
          op (select-operation doc operation-name)
          op-type (:operation op)
          root-type-kw (case op-type
@@ -659,7 +695,7 @@
                                  (when (= :fragment-definition (:kind d))
                                    [(:name d) d])))
                          (:definitions doc))
-         root-sels (collect-selections cschema all-types fragments root-type-kw (:selection-set op) coerced-vars)
+         root-sels (collect-selections cschema all-types fragments root-type-kw (:selection-set op) coerced-vars eff-deadline)
          pstate {:schema compiled-schema
                  :coerce-schema cschema
                  :all-types all-types
@@ -667,6 +703,7 @@
                  :ctx (or ctx {})
                  :coerced-vars coerced-vars
                  :op-type op-type
+                 :deadline-ns eff-deadline
                  :steps (volatile! [])
                  :auth-predicates (volatile! [])
                  :root-denied? (volatile! false)

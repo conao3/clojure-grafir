@@ -4,6 +4,7 @@
     [clojure.test :refer [deftest is testing]]
     [grafir.gql.parser :as parser]
     [grafir.gql.validate :as validate]
+    [grafir.plan :as plan]
     [grafir.schema.core :as schema]))
 
 
@@ -177,3 +178,45 @@
     (let [q "{ a b c d e f g h }"
           errs (validate-str q {:max-errors 3})]
       (is (= 3 (count errs))))))
+
+
+(defn- fragment-doubling-doc
+  [levels]
+  (str "query { ...F" levels " }\n"
+       "fragment F0 on Query { __typename }\n"
+       (str/join "\n"
+                 (for [i (range 1 (inc levels))]
+                   (str "fragment F" i " on Query { ...F" (dec i) " ...F" (dec i) " }")))))
+
+
+(deftest fragment-doubling-bomb-is-rejected-quickly
+  (let [q (fragment-doubling-doc 30)
+        doc (parser/parse-document q)]
+    (testing "30-level fragment doubling finishes validation in under 1s"
+      (let [t0 (System/nanoTime)
+            fut (future (validate/validate-document test-schema doc))
+            res (deref fut 1000 ::timeout)
+            elapsed-ms (/ (- (System/nanoTime) t0) 1e6)]
+        (when (= ::timeout res)
+          (future-cancel fut))
+        (is (not= ::timeout res) "Validation timed out on 30-level fragment doubling document")
+        (is (< elapsed-ms 1000.0))))
+
+    (testing "30-level fragment doubling finishes planning in under 1s"
+      (let [t0 (System/nanoTime)
+            fut (future (plan/explain test-schema doc {}))
+            res (deref fut 1000 ::timeout)
+            elapsed-ms (/ (- (System/nanoTime) t0) 1e6)]
+        (when (= ::timeout res)
+          (future-cancel fut))
+        (is (not= ::timeout res) "Planning timed out on 30-level fragment doubling document")
+        (is (< elapsed-ms 1000.0))))
+
+    (testing "expired deadline aborts validation and planning"
+      (let [expired (- (System/nanoTime) 1000000)]
+        (is (thrown-with-msg?
+              clojure.lang.ExceptionInfo #"Execution timed out"
+              (validate/validate-document test-schema doc {:deadline-ns expired})))
+        (is (thrown-with-msg?
+              clojure.lang.ExceptionInfo #"Execution timed out"
+              (plan/explain test-schema doc {:deadline-ns expired})))))))
