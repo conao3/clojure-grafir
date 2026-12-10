@@ -1,6 +1,7 @@
 (ns grafir.schema.introspection-test
   (:require
     [clojure.test :refer [deftest is testing]]
+    [grafir.exec :as exec]
     [grafir.schema.core :as schema]
     [grafir.schema.introspection :as intro]))
 
@@ -99,3 +100,33 @@
             (intro/introspect-type s {:roles #{:user}} "User")))
       (is (some? (intro/introspect-schema s {:roles #{:admin}})))
       (is (some? (intro/introspect-type s {:roles #{:admin}} "User"))))))
+
+
+(deftest introspection-query-include-deprecated-and-nested-types-test
+  (testing "executes includeDeprecated on __Directive.args and resolves nested __Type fields lazily"
+    (let [s (sample-schema
+              {:directives {:tag {:locations [:FIELD]
+                                  :args {:name {:type :String}
+                                         :legacy {:type :Boolean
+                                                  :deprecation-reason "Old arg"}}}}})
+          res (exec/execute
+                s
+                "{ __schema {
+                     queryType { name fields(includeDeprecated: true) { name args { name type { name isOneOf inputFields { name } } } } }
+                     directives { name defaultArgs: args { name } allArgs: args(includeDeprecated: true) { name isDeprecated deprecationReason } }
+                   }
+                   __type(name: \"Node\") { possibleTypes { name fields { name } } } }")]
+      (is (nil? (:errors res)))
+      (let [q-fields (get-in res [:data :__schema :queryType :fields])
+            tag-dir (first (filter #(= "tag" (:name %))
+                                   (get-in res [:data :__schema :directives])))
+            possible (get-in res [:data :__type :possibleTypes])]
+        (is (= ["oldField" "user"] (mapv :name q-fields)))
+        (is (= {:name "Lookup" :isOneOf true :inputFields [{:name "email"} {:name "id"}]}
+               (-> (second q-fields) :args first :type)))
+        (is (= [{:name "name"}] (:defaultArgs tag-dir)))
+        (is (= [{:name "legacy" :isDeprecated true :deprecationReason "Old arg"}
+                {:name "name" :isDeprecated false :deprecationReason nil}]
+               (:allArgs tag-dir)))
+        (is (= [{:name "User" :fields [{:name "email"} {:name "id"}]}]
+               possible))))))
