@@ -29,16 +29,34 @@
                        :deprecation-reason nil}})
 
 
+(declare build-type-fields
+         build-type-interfaces
+         build-type-possible-types
+         build-type-enum-values
+         build-type-input-fields
+         build-args)
+
+
+(defn- resolve-named-tdef
+  [parent-val]
+  (when-let [tname (:name parent-val)]
+    (when-let [types-map (:grafir/types-map (meta parent-val))]
+      (get types-map (keyword tname)))))
+
+
 (defn- intro-field
   ([nm type-expr]
-   (intro-field nm type-expr {}))
+   (intro-field nm type-expr {} nil))
   ([nm type-expr args]
-   {:name nm
-    :type type-expr
-    :args args
-    :description nil
-    :deprecated? false
-    :deprecation-reason nil}))
+   (intro-field nm type-expr args nil))
+  ([nm type-expr args resolve-fn]
+   (cond-> {:name nm
+            :type type-expr
+            :args args
+            :description nil
+            :deprecated? false
+            :deprecation-reason nil}
+     (some? resolve-fn) (assoc :resolve resolve-fn))))
 
 
 (defn- intro-enum-vals
@@ -75,14 +93,61 @@
     :interfaces []
     :fields {:kind (intro-field :kind [:non-null :__TypeKind])
              :name (intro-field :name :String)
-             :description (intro-field :description :String)
-             :specifiedByURL (intro-field :specifiedByURL :String)
-             :isOneOf (intro-field :isOneOf :Boolean)
-             :fields (intro-field :fields [:list [:non-null :__Field]] include-deprecated-arg)
-             :interfaces (intro-field :interfaces [:list [:non-null :__Type]])
-             :possibleTypes (intro-field :possibleTypes [:list [:non-null :__Type]])
-             :enumValues (intro-field :enumValues [:list [:non-null :__EnumValue]] include-deprecated-arg)
-             :inputFields (intro-field :inputFields [:list [:non-null :__InputValue]] include-deprecated-arg)
+             :description (intro-field :description :String {}
+                                       (fn [_ _ parent-val]
+                                         (if-let [tdef (resolve-named-tdef parent-val)]
+                                           (:description tdef)
+                                           (:description parent-val))))
+             :specifiedByURL (intro-field :specifiedByURL :String {}
+                                          (fn [_ _ parent-val]
+                                            (if-let [tdef (resolve-named-tdef parent-val)]
+                                              (when (= :scalar (:kind tdef))
+                                                (:specified-by-url tdef))
+                                              (:specifiedByURL parent-val))))
+             :isOneOf (intro-field :isOneOf :Boolean {}
+                                   (fn [_ _ parent-val]
+                                     (if-let [tdef (resolve-named-tdef parent-val)]
+                                       (when (= :input-object (:kind tdef))
+                                         (boolean (:one-of? tdef)))
+                                       (:isOneOf parent-val))))
+             :fields (intro-field :fields [:list [:non-null :__Field]] include-deprecated-arg
+                                  (fn [_ args parent-val]
+                                    (if-let [tdef (resolve-named-tdef parent-val)]
+                                      (build-type-fields
+                                        (:grafir/types-map (meta parent-val))
+                                        tdef
+                                        {:include-deprecated? (boolean (:includeDeprecated args))})
+                                      (:fields parent-val))))
+             :interfaces (intro-field :interfaces [:list [:non-null :__Type]] {}
+                                      (fn [_ _ parent-val]
+                                        (if-let [tdef (resolve-named-tdef parent-val)]
+                                          (build-type-interfaces
+                                            (:grafir/types-map (meta parent-val))
+                                            tdef)
+                                          (:interfaces parent-val))))
+             :possibleTypes (intro-field :possibleTypes [:list [:non-null :__Type]] {}
+                                         (fn [_ _ parent-val]
+                                           (if-let [tdef (resolve-named-tdef parent-val)]
+                                             (build-type-possible-types
+                                               (:grafir/types-map (meta parent-val))
+                                               (keyword (:name parent-val))
+                                               tdef)
+                                             (:possibleTypes parent-val))))
+             :enumValues (intro-field :enumValues [:list [:non-null :__EnumValue]] include-deprecated-arg
+                                      (fn [_ args parent-val]
+                                        (if-let [tdef (resolve-named-tdef parent-val)]
+                                          (build-type-enum-values
+                                            tdef
+                                            {:include-deprecated? (boolean (:includeDeprecated args))})
+                                          (:enumValues parent-val))))
+             :inputFields (intro-field :inputFields [:list [:non-null :__InputValue]] include-deprecated-arg
+                                       (fn [_ args parent-val]
+                                         (if-let [tdef (resolve-named-tdef parent-val)]
+                                           (build-type-input-fields
+                                             (:grafir/types-map (meta parent-val))
+                                             tdef
+                                             {:include-deprecated? (boolean (:includeDeprecated args))})
+                                           (:inputFields parent-val))))
              :ofType (intro-field :ofType :__Type)}}
 
    :__Field
@@ -93,7 +158,14 @@
     :interfaces []
     :fields {:name (intro-field :name [:non-null :String])
              :description (intro-field :description :String)
-             :args (intro-field :args [:non-null [:list [:non-null :__InputValue]]] include-deprecated-arg)
+             :args (intro-field :args [:non-null [:list [:non-null :__InputValue]]] include-deprecated-arg
+                                (fn [_ args parent-val]
+                                  (if-let [fdef (:grafir/field-def (meta parent-val))]
+                                    (build-args
+                                      (:grafir/types-map (meta parent-val))
+                                      (:args fdef)
+                                      {:include-deprecated? (boolean (:includeDeprecated args))})
+                                    (:args parent-val))))
              :type (intro-field :type [:non-null :__Type])
              :isDeprecated (intro-field :isDeprecated [:non-null :Boolean])
              :deprecationReason (intro-field :deprecationReason :String)}}
@@ -132,7 +204,14 @@
              :description (intro-field :description :String)
              :isRepeatable (intro-field :isRepeatable [:non-null :Boolean])
              :locations (intro-field :locations [:non-null [:list [:non-null :__DirectiveLocation]]])
-             :args (intro-field :args [:non-null [:list [:non-null :__InputValue]]] include-deprecated-arg)}}
+             :args (intro-field :args [:non-null [:list [:non-null :__InputValue]]] include-deprecated-arg
+                                (fn [_ args parent-val]
+                                  (if-let [ddef (:grafir/dir-def (meta parent-val))]
+                                    (build-args
+                                      (:grafir/types-map (meta parent-val))
+                                      (:args ddef)
+                                      {:include-deprecated? (boolean (:includeDeprecated args))})
+                                    (:args parent-val))))}}
 
    :__TypeKind
    {:name :__TypeKind
@@ -194,24 +273,31 @@
 
 (defn build-type-ref
   "Builds a shallow __Type reference map for a type expression (handling LIST
-   and NON_NULL wrappers without recursing into named type fields)."
+   and NON_NULL wrappers without recursing into named type fields). Carries
+   types-map metadata so nested __Type fields can resolve lazily during execution."
   [types-map type-expr]
   (cond
     (and (vector? type-expr) (= :non-null (first type-expr)))
-    {:kind "NON_NULL"
-     :name nil
-     :ofType (build-type-ref types-map (second type-expr))}
+    (with-meta
+      {:kind "NON_NULL"
+       :name nil
+       :ofType (build-type-ref types-map (second type-expr))}
+      {:grafir/types-map types-map})
 
     (and (vector? type-expr) (= :list (first type-expr)))
-    {:kind "LIST"
-     :name nil
-     :ofType (build-type-ref types-map (second type-expr))}
+    (with-meta
+      {:kind "LIST"
+       :name nil
+       :ofType (build-type-ref types-map (second type-expr))}
+      {:grafir/types-map types-map})
 
     (keyword? type-expr)
     (when-let [tdef (get types-map type-expr)]
-      {:kind (get kind->gql-string (:kind tdef))
-       :name (name type-expr)
-       :ofType nil})
+      (with-meta
+        {:kind (get kind->gql-string (:kind tdef))
+         :name (name type-expr)
+         :ofType nil}
+        {:grafir/types-map types-map}))
 
     :else nil))
 
@@ -229,6 +315,14 @@
                         (:deprecation-reason iv-def))})
 
 
+(defn- build-args
+  [types-map args-map {:keys [include-deprecated?] :or {include-deprecated? false}}]
+  (->> (vals args-map)
+       (filter #(or include-deprecated? (not (:deprecated? %))))
+       (sort-by (comp name :name))
+       (mapv #(build-input-value types-map %))))
+
+
 (defn build-enum-value
   "Builds an __EnumValue map from a compiled enum value definition."
   [ev-def]
@@ -243,34 +337,32 @@
   "Builds a __Field map from a compiled field definition."
   ([types-map field-def]
    (build-field types-map field-def {}))
-  ([types-map field-def {:keys [include-deprecated?] :or {include-deprecated? false}}]
-   (let [args (->> (vals (:args field-def))
-                   (filter #(or include-deprecated? (not (:deprecated? %))))
-                   (sort-by (comp name :name))
-                   (mapv #(build-input-value types-map %)))]
+  ([types-map field-def opts]
+   (with-meta
      {:name (name (:name field-def))
       :description (:description field-def)
-      :args args
+      :args (build-args types-map (:args field-def) opts)
       :type (build-type-ref types-map (:type field-def))
       :isDeprecated (boolean (:deprecated? field-def))
       :deprecationReason (when (:deprecated? field-def)
-                           (:deprecation-reason field-def))})))
+                           (:deprecation-reason field-def))}
+     {:grafir/types-map types-map
+      :grafir/field-def field-def})))
 
 
 (defn build-directive
   "Builds a __Directive map from a compiled directive definition."
   ([types-map dir-def]
    (build-directive types-map dir-def {}))
-  ([types-map dir-def {:keys [include-deprecated?] :or {include-deprecated? false}}]
-   (let [args (->> (vals (:args dir-def))
-                   (filter #(or include-deprecated? (not (:deprecated? %))))
-                   (sort-by (comp name :name))
-                   (mapv #(build-input-value types-map %)))]
+  ([types-map dir-def opts]
+   (with-meta
      {:name (name (:name dir-def))
       :description (:description dir-def)
       :isRepeatable (boolean (:repeatable? dir-def))
       :locations (mapv name (:locations dir-def))
-      :args args})))
+      :args (build-args types-map (:args dir-def) opts)}
+     {:grafir/types-map types-map
+      :grafir/dir-def dir-def})))
 
 
 (defn- interface-implementors
@@ -283,48 +375,75 @@
        (mapv #(build-type-ref types-map (:name %)))))
 
 
+(defn- build-type-fields
+  [types-map tdef {:keys [include-deprecated?] :or {include-deprecated? false} :as opts}]
+  (when (contains? #{:object :interface} (:kind tdef))
+    (->> (vals (:fields tdef))
+         (filter #(or include-deprecated? (not (:deprecated? %))))
+         (sort-by (comp name :name))
+         (mapv #(build-field types-map % opts)))))
+
+
+(defn- build-type-interfaces
+  [types-map tdef]
+  (when (contains? #{:object :interface} (:kind tdef))
+    (->> (:interfaces tdef)
+         (sort-by name)
+         (mapv #(build-type-ref types-map %)))))
+
+
+(defn- build-type-possible-types
+  [types-map tk tdef]
+  (case (:kind tdef)
+    :union (->> (:members tdef)
+                (sort-by name)
+                (mapv #(build-type-ref types-map %)))
+    :interface (interface-implementors types-map tk)
+    nil))
+
+
+(defn- build-type-enum-values
+  [tdef {:keys [include-deprecated?] :or {include-deprecated? false}}]
+  (when (= :enum (:kind tdef))
+    (->> (:values tdef)
+         (filter #(or include-deprecated? (not (:deprecated? %))))
+         (mapv build-enum-value))))
+
+
+(defn- build-type-input-fields
+  [types-map tdef {:keys [include-deprecated?] :or {include-deprecated? false}}]
+  (when (= :input-object (:kind tdef))
+    (->> (vals (:fields tdef))
+         (filter #(or include-deprecated? (not (:deprecated? %))))
+         (sort-by (comp name :name))
+         (mapv #(build-input-value types-map %)))))
+
+
 (defn build-type
   "Builds a full __Type introspection map for type-kw in compiled-schema."
   ([compiled-schema type-kw]
    (build-type compiled-schema type-kw {}))
-  ([compiled-schema type-kw {:keys [include-deprecated?] :or {include-deprecated? false} :as opts}]
+  ([compiled-schema type-kw opts]
    (let [types-map (all-types compiled-schema)
          tk (if (string? type-kw) (keyword type-kw) type-kw)
          tdef (get types-map tk)]
      (when tdef
        (let [kind (:kind tdef)]
-         {:kind (get kind->gql-string kind)
-          :name (name tk)
-          :description (:description tdef)
-          :specifiedByURL (when (= :scalar kind)
-                            (:specified-by-url tdef))
-          :isOneOf (when (= :input-object kind)
-                     (boolean (:one-of? tdef)))
-          :fields (when (contains? #{:object :interface} kind)
-                    (->> (vals (:fields tdef))
-                         (filter #(or include-deprecated? (not (:deprecated? %))))
-                         (sort-by (comp name :name))
-                         (mapv #(build-field types-map % opts))))
-          :interfaces (when (contains? #{:object :interface} kind)
-                        (->> (:interfaces tdef)
-                             (sort-by name)
-                             (mapv #(build-type-ref types-map %))))
-          :possibleTypes (case kind
-                           :union (->> (:members tdef)
-                                       (sort-by name)
-                                       (mapv #(build-type-ref types-map %)))
-                           :interface (interface-implementors types-map tk)
-                           nil)
-          :enumValues (when (= :enum kind)
-                        (->> (:values tdef)
-                             (filter #(or include-deprecated? (not (:deprecated? %))))
-                             (mapv build-enum-value)))
-          :inputFields (when (= :input-object kind)
-                         (->> (vals (:fields tdef))
-                              (filter #(or include-deprecated? (not (:deprecated? %))))
-                              (sort-by (comp name :name))
-                              (mapv #(build-input-value types-map %))))
-          :ofType nil})))))
+         (with-meta
+           {:kind (get kind->gql-string kind)
+            :name (name tk)
+            :description (:description tdef)
+            :specifiedByURL (when (= :scalar kind)
+                              (:specified-by-url tdef))
+            :isOneOf (when (= :input-object kind)
+                       (boolean (:one-of? tdef)))
+            :fields (build-type-fields types-map tdef opts)
+            :interfaces (build-type-interfaces types-map tdef)
+            :possibleTypes (build-type-possible-types types-map tk tdef)
+            :enumValues (build-type-enum-values tdef opts)
+            :inputFields (build-type-input-fields types-map tdef opts)
+            :ofType nil}
+           {:grafir/types-map types-map}))))))
 
 
 (defn check-introspection-access

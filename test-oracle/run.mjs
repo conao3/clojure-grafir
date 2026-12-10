@@ -13,6 +13,7 @@ import {
   GraphQLList,
   GraphQLID,
   GraphQLInt,
+  GraphQLBoolean,
   GraphQLString,
   GraphQLError,
   Kind,
@@ -109,6 +110,7 @@ const RoleEnum = new GraphQLEnumType({
     ADMIN: { value: 'ADMIN' },
     EDITOR: { value: 'EDITOR' },
     MEMBER: { value: 'MEMBER' },
+    GUEST: { value: 'GUEST', deprecationReason: 'No guest role' },
   },
 });
 
@@ -129,13 +131,23 @@ const NamedInterface = new GraphQLInterfaceType({
 const BrokenBoxType = new GraphQLObjectType({
   name: 'BrokenBox',
   fields: {
-    mustExist: { type: new GraphQLNonNull(GraphQLString) },
+    mustExist: {
+      type: new GraphQLNonNull(GraphQLString),
+      args: {
+        legacy: { type: GraphQLBoolean, deprecationReason: 'Unused' },
+        mode: { type: GraphQLString },
+      },
+    },
+    oldLabel: {
+      type: GraphQLString,
+      deprecationReason: 'Use mustExist',
+    },
   },
 });
 
 const UserType = new GraphQLObjectType({
   name: 'User',
-  interfaces: [NodeInterface, NamedInterface],
+  interfaces: [NamedInterface, NodeInterface],
   fields: () => ({
     id: { type: new GraphQLNonNull(GraphQLID) },
     name: { type: new GraphQLNonNull(GraphQLString) },
@@ -210,9 +222,10 @@ const CatType = new GraphQLObjectType({
 const UserFilterInput = new GraphQLInputObjectType({
   name: 'UserFilter',
   fields: {
-    role: { type: RoleEnum },
-    minNameLen: { type: GraphQLInt, defaultValue: 0 },
     joinedAfter: { type: DateScalar },
+    legacyFlag: { type: GraphQLBoolean, deprecationReason: 'Removed' },
+    minNameLen: { type: GraphQLInt, defaultValue: 0 },
+    role: { type: RoleEnum },
   },
 });
 
@@ -228,22 +241,87 @@ const UserLookupInput = new GraphQLInputObjectType({
 const MutationResultType = new GraphQLObjectType({
   name: 'MutationResult',
   fields: {
-    step: { type: new GraphQLNonNull(GraphQLInt) },
-    label: { type: new GraphQLNonNull(GraphQLString) },
     counter: { type: new GraphQLNonNull(GraphQLInt) },
+    label: { type: new GraphQLNonNull(GraphQLString) },
+    step: { type: new GraphQLNonNull(GraphQLInt) },
   },
 });
 
 const QueryType = new GraphQLObjectType({
   name: 'Query',
   fields: {
-    ping: {
+    boomListItem: {
+      type: new GraphQLList(new GraphQLNonNull(GraphQLString)),
+      resolve: () => ['ok', null, 'after'],
+    },
+    boomNonNullListItem: {
+      type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLString))),
+      resolve: () => ['ok', null],
+    },
+    boomNullable: {
+      type: GraphQLString,
+      resolve: () => {
+        throw new GraphQLError('Boom nullable');
+      },
+    },
+    boomRoot: {
       type: new GraphQLNonNull(GraphQLString),
-      resolve: () => 'pong',
+      resolve: () => null,
+    },
+    deepBubble: {
+      type: UserType,
+      resolve: () => usersData['u-alice'],
+    },
+    echoDate: {
+      type: new GraphQLNonNull(DateScalar),
+      args: { d: { type: new GraphQLNonNull(DateScalar) } },
+      resolve: (_, { d }) => d,
+    },
+    echoInt: {
+      type: new GraphQLNonNull(GraphQLInt),
+      args: { n: { type: new GraphQLNonNull(GraphQLInt) } },
+      resolve: (_, { n }) => n,
+    },
+    echoList: {
+      type: new GraphQLList(new GraphQLNonNull(GraphQLString)),
+      args: { xs: { type: new GraphQLList(new GraphQLNonNull(GraphQLString)) } },
+      resolve: (_, { xs }) => xs ?? null,
+    },
+    lookupUser: {
+      type: UserType,
+      args: { by: { type: new GraphQLNonNull(UserLookupInput) } },
+      resolve: (_, { by }) => {
+        if (by.id !== undefined) return usersData[String(by.id)] ?? null;
+        if (by.name !== undefined) return orderedUsers.find((u) => u.name === by.name) ?? null;
+        return null;
+      },
+    },
+    nestedBubble: {
+      type: UserType,
+      resolve: () => usersData['u-broken'],
+    },
+    node: {
+      type: NodeInterface,
+      args: { id: { type: new GraphQLNonNull(GraphQLID) } },
+      resolve: (_, { id }) => usersData[String(id)] ?? articlesData[String(id)] ?? null,
     },
     pets: {
       type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(PetInterface))),
       resolve: () => petsData,
+    },
+    ping: {
+      type: new GraphQLNonNull(GraphQLString),
+      resolve: () => 'pong',
+    },
+    search: {
+      type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(SearchResultUnion))),
+      args: { term: { type: new GraphQLNonNull(GraphQLString) } },
+      resolve: (_, { term }) => {
+        const t = term.toLowerCase();
+        const us = orderedUsers.filter((u) => u.name.toLowerCase().includes(t));
+        const as = Object.values(articlesData).filter((a) => a.title.toLowerCase().includes(t));
+        return [...us, ...as];
+      },
     },
     user: {
       type: UserType,
@@ -271,91 +349,26 @@ const QueryType = new GraphQLObjectType({
         return res.slice(0, limit ?? 10);
       },
     },
-    lookupUser: {
-      type: UserType,
-      args: { by: { type: new GraphQLNonNull(UserLookupInput) } },
-      resolve: (_, { by }) => {
-        if (by.id !== undefined) return usersData[String(by.id)] ?? null;
-        if (by.name !== undefined) return orderedUsers.find((u) => u.name === by.name) ?? null;
-        return null;
-      },
-    },
-    node: {
-      type: NodeInterface,
-      args: { id: { type: new GraphQLNonNull(GraphQLID) } },
-      resolve: (_, { id }) => usersData[String(id)] ?? articlesData[String(id)] ?? null,
-    },
-    search: {
-      type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(SearchResultUnion))),
-      args: { term: { type: new GraphQLNonNull(GraphQLString) } },
-      resolve: (_, { term }) => {
-        const t = term.toLowerCase();
-        const us = orderedUsers.filter((u) => u.name.toLowerCase().includes(t));
-        const as = Object.values(articlesData).filter((a) => a.title.toLowerCase().includes(t));
-        return [...us, ...as];
-      },
-    },
-    echoInt: {
-      type: new GraphQLNonNull(GraphQLInt),
-      args: { n: { type: new GraphQLNonNull(GraphQLInt) } },
-      resolve: (_, { n }) => n,
-    },
-    echoDate: {
-      type: new GraphQLNonNull(DateScalar),
-      args: { d: { type: new GraphQLNonNull(DateScalar) } },
-      resolve: (_, { d }) => d,
-    },
-    echoList: {
-      type: new GraphQLList(new GraphQLNonNull(GraphQLString)),
-      args: { xs: { type: new GraphQLList(new GraphQLNonNull(GraphQLString)) } },
-      resolve: (_, { xs }) => xs ?? null,
-    },
-    boomRoot: {
-      type: new GraphQLNonNull(GraphQLString),
-      resolve: () => null,
-    },
-    boomNullable: {
-      type: GraphQLString,
-      resolve: () => {
-        throw new GraphQLError('Boom nullable');
-      },
-    },
-    boomListItem: {
-      type: new GraphQLList(new GraphQLNonNull(GraphQLString)),
-      resolve: () => ['ok', null, 'after'],
-    },
-    boomNonNullListItem: {
-      type: new GraphQLNonNull(new GraphQLList(new GraphQLNonNull(GraphQLString))),
-      resolve: () => ['ok', null],
-    },
-    nestedBubble: {
-      type: UserType,
-      resolve: () => usersData['u-broken'],
-    },
-    deepBubble: {
-      type: UserType,
-      resolve: () => usersData['u-alice'],
-    },
   },
 });
 
 const MutationType = new GraphQLObjectType({
   name: 'Mutation',
   fields: {
-    recordStep: {
-      type: new GraphQLNonNull(MutationResultType),
-      args: { label: { type: new GraphQLNonNull(GraphQLString) } },
-      resolve: (_, { label }) => {
-        mutationCounter += 1;
-        return { step: mutationCounter, label, counter: mutationCounter };
-      },
-    },
     failStep: {
       type: MutationResultType,
       args: { label: { type: new GraphQLNonNull(GraphQLString) } },
       resolve: (_, { label }) => {
         mutationCounter += 1;
         throw new GraphQLError(`Failed step: ${label}`);
+      },
+    },
+    recordStep: {
+      type: new GraphQLNonNull(MutationResultType),
+      args: { label: { type: new GraphQLNonNull(GraphQLString) } },
+      resolve: (_, { label }) => {
+        mutationCounter += 1;
+        return { step: mutationCounter, label, counter: mutationCounter };
       },
     },
   },
@@ -467,6 +480,16 @@ const testCases = [
     id: 'valid-introspection-schema-and-type',
     kind: 'valid',
     query: '{ __schema { queryType { name } mutationType { name } } __type(name: "Role") { name kind enumValues { name } } }',
+  },
+  {
+    id: 'introspection-include-deprecated',
+    kind: 'valid',
+    query: '{ boxDefault: __type(name: "BrokenBox") { fields { name args { name } } } boxAll: __type(name: "BrokenBox") { fields(includeDeprecated: true) { name isDeprecated deprecationReason args(includeDeprecated: true) { name isDeprecated deprecationReason } } } roleDefault: __type(name: "Role") { enumValues { name } } roleAll: __type(name: "Role") { enumValues(includeDeprecated: true) { name isDeprecated deprecationReason } } filterDefault: __type(name: "UserFilter") { inputFields { name } } filterAll: __type(name: "UserFilter") { inputFields(includeDeprecated: true) { name isDeprecated deprecationReason } } }',
+  },
+  {
+    id: 'introspection-nested-type-fields',
+    kind: 'valid',
+    query: '{ __schema { queryType { name fields { name } } mutationType { name fields { name type { kind name fields { name } ofType { kind name fields { name } } } } } } __type(name: "User") { interfaces { name fields { name } } } }',
   },
   {
     id: 'valid-single-item-to-list-coercion',
