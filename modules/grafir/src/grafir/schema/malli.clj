@@ -1,10 +1,12 @@
 (ns grafir.schema.malli
-  "Opt-in Malli schema overlay for GraphQL object types.
+  "Malli schema overlay for GraphQL object types.
 
-   Objects declare :malli/ref and a mandatory :expose allowlist so unexposed
-   domain fields can never leak into the GraphQL schema. Standard Malli types
-   map deterministically, custom :type-mappers are supported, and unmapped or
-   unmappable constructs fail at compile time."
+   Objects declare :malli/ref and control field visibility via :expose (allowlist,
+   implicitly including Malli keys configured in :fields), :exclude (denylist),
+   Malli field metadata {:grafir/exclude true}, or omitting both to expose all
+   non-excluded Malli keys. Standard Malli types map deterministically, custom
+   :type-mappers are supported, and unmapped or unmappable exposed constructs
+   fail at compile time."
   (:require
     [clojure.string :as str]
     [malli.core :as m]
@@ -256,18 +258,46 @@
                        :schema-form (m/form schema)})))))
 
 
+(defn- entry-excluded-by-meta?
+  [{:keys [props schema]}]
+  (or (true? (:grafir/exclude props))
+      (true? (:grafir/exclude (m/properties schema)))))
+
+
 (defn expand-object
-  "Expands a GraphQL object type definition carrying :malli/ref and :expose.
+  "Expands a GraphQL object type definition carrying :malli/ref.
+   Supports :expose (allowlist; Malli fields present in :fields are exposed
+   without repeating them in :expose), :exclude (denylist), Malli entry or
+   schema property {:grafir/exclude true}, or omitting both :expose and :exclude
+   to expose all non-excluded Malli map keys.
    Returns {:type-def <expanded-type-def> :generated-types {<enum-kw> <enum-def>}}."
   [type-name type-def {:keys [malli-registry type-mappers ref->gql-type]}]
   (let [ref-key (:malli/ref type-def)
-        expose (:expose type-def)]
-    (when-not (and (vector? expose) (seq expose) (every? keyword? expose))
+        has-expose? (contains? type-def :expose)
+        has-exclude? (contains? type-def :exclude)
+        expose (:expose type-def)
+        exclude (:exclude type-def)]
+    (when (and has-expose? has-exclude?)
       (throw (ex-info (str "Malli object " type-name
-                           " requires a non-empty vector :expose allowlist of field keywords")
+                           " cannot specify both :expose and :exclude")
+                      {:grafir/error :conflicting-malli-expose-exclude
+                       :type type-name
+                       :expose expose
+                       :exclude exclude})))
+    (when (and has-expose?
+               (not (and (vector? expose) (seq expose) (every? keyword? expose))))
+      (throw (ex-info (str "Malli object " type-name
+                           " :expose must be a non-empty vector of field keywords")
                       {:grafir/error :invalid-malli-expose
                        :type type-name
                        :expose expose})))
+    (when (and has-exclude?
+               (not (and (vector? exclude) (every? keyword? exclude))))
+      (throw (ex-info (str "Malli object " type-name
+                           " :exclude must be a vector of field keywords")
+                      {:grafir/error :invalid-malli-exclude
+                       :type type-name
+                       :exclude exclude})))
     (let [registry (build-registry malli-registry type-mappers)
           raw-schema (lookup-ref-schema registry malli-registry ref-key)
           resolved-schema (if (= :ref (m/type raw-schema))
@@ -279,57 +309,101 @@
                          :type type-name
                          :ref ref-key
                          :malli-type (m/type resolved-schema)})))
-      (let [entries (into {}
+      (let [children (m/children resolved-schema)
+            entry-order (mapv first children)
+            entries (into {}
                           (map (fn [[k props child-schema]]
                                  [k {:props props :schema child-schema}]))
-                          (m/children resolved-schema))
-            expose-set (set expose)
+                          children)
+            meta-excluded-set (into #{}
+                                    (keep (fn [[k entry]]
+                                            (when (entry-excluded-by-meta? entry) k)))
+                                    entries)
+            exclude-set (if has-exclude? (set exclude) #{})
+            all-excluded-set (into meta-excluded-set exclude-set)
             explicit-fields (:fields type-def {})]
-        ;; Reject explicit overrides targeting unexposed internal Malli fields
+        ;; Validate keys listed in :expose exist and are not excluded via Malli metadata
+        (when has-expose?
+          (doseq [field-kw expose]
+            (when-not (contains? entries field-kw)
+              (throw (ex-info (str "Exposed field " field-kw
+                                   " not found in Malli schema " ref-key
+                                   " for type " type-name)
+                              {:grafir/error :malli-field-not-found
+                               :type type-name
+                               :field field-kw
+                               :ref ref-key})))
+            (when (contains? meta-excluded-set field-kw)
+              (throw (ex-info (str "Cannot expose Malli field " field-kw
+                                   " on " type-name
+                                   " because it is marked {:grafir/exclude true}")
+                              {:grafir/error :malli-excluded-field
+                               :type type-name
+                               :field field-kw
+                               :ref ref-key})))))
+        ;; Validate keys listed in :exclude exist in the Malli schema
+        (when has-exclude?
+          (doseq [field-kw exclude]
+            (when-not (contains? entries field-kw)
+              (throw (ex-info (str "Excluded field " field-kw
+                                   " not found in Malli schema " ref-key
+                                   " for type " type-name)
+                              {:grafir/error :malli-field-not-found
+                               :type type-name
+                               :field field-kw
+                               :ref ref-key})))))
+        ;; Reject configuring excluded Malli fields in :fields
         (doseq [k (keys explicit-fields)]
-          (when (and (contains? entries k) (not (contains? expose-set k)))
-            (throw (ex-info (str "Cannot configure unexposed Malli field " k
-                                 " on " type-name " without listing it in :expose")
-                            {:grafir/error :malli-unexposed-field
+          (when (contains? all-excluded-set k)
+            (throw (ex-info (str "Cannot configure excluded Malli field " k
+                                 " on " type-name)
+                            {:grafir/error :malli-excluded-field
                              :type type-name
                              :field k
                              :ref ref-key}))))
-        ;; Validate every exposed field exists and map its Malli type
-        (let [{:keys [mapped-fields generated-types]}
+        ;; Determine ordered deduplicated Malli keys to expose
+        (let [exposed-keys
+              (if has-expose?
+                (let [base-set (set expose)
+                      extra-malli-keys (filterv (fn [k]
+                                                  (and (contains? explicit-fields k)
+                                                       (not (contains? base-set k))))
+                                                entry-order)]
+                  (into (vec (distinct expose)) extra-malli-keys))
+                (filterv #(not (contains? all-excluded-set %)) entry-order))
+              {:keys [mapped-fields generated-types]}
               (reduce
                 (fn [acc field-kw]
-                  (let [entry (get entries field-kw)]
-                    (when-not entry
-                      (throw (ex-info (str "Exposed field " field-kw
-                                           " not found in Malli schema " ref-key
-                                           " for type " type-name)
-                                      {:grafir/error :malli-field-not-found
-                                       :type type-name
-                                       :field field-kw
-                                       :ref ref-key})))
-                    (let [optional? (boolean (:optional (:props entry)))
-                          {:keys [type generated-types]}
-                          (map-malli-schema (:schema entry)
-                                            {:type-mappers type-mappers
-                                             :ref->gql-type ref->gql-type
-                                             :type-name type-name
-                                             :field-name field-kw
-                                             :nullable? optional?})
-                          override (get explicit-fields field-kw)
-                          merged-field (merge {:type type} override)]
-                      (-> acc
-                          (assoc-in [:mapped-fields field-kw] merged-field)
-                          (update :generated-types merge generated-types)))))
+                  (let [entry (get entries field-kw)
+                        optional? (boolean (:optional (:props entry)))
+                        {:keys [type generated-types]}
+                        (map-malli-schema (:schema entry)
+                                          {:type-mappers type-mappers
+                                           :ref->gql-type ref->gql-type
+                                           :type-name type-name
+                                           :field-name field-kw
+                                           :nullable? optional?})
+                        override (get explicit-fields field-kw)
+                        merged-field (merge {:type type} override)]
+                    (-> acc
+                        (assoc-in [:mapped-fields field-kw] merged-field)
+                        (update :generated-types merge generated-types))))
                 {:mapped-fields {}
                  :generated-types {}}
-                expose)
+                exposed-keys)
               ;; Keep explicit GraphQL-only/computed fields that are not in the Malli map
               extra-fields (into {}
                                  (remove (fn [[k _]] (contains? entries k)))
                                  explicit-fields)
               final-fields (merge mapped-fields extra-fields)]
+          (when (empty? final-fields)
+            (throw (ex-info (str "Malli object " type-name
+                                 " has no exposed fields after applying exclusions")
+                            {:grafir/error :empty-malli-object
+                             :type type-name
+                             :ref ref-key})))
           {:type-def (-> type-def
                          (assoc :kind :object
                                 :fields final-fields)
-                         (dissoc :malli/ref :expose))
+                         (dissoc :malli/ref :expose :exclude))
            :generated-types generated-types})))))

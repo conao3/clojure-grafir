@@ -68,7 +68,7 @@ Include only `io.github.conao3/grafir` if you do not need PostgreSQL integration
 
 | Clojars Coordinate | Role |
 |---|---|
-| `io.github.conao3/grafir` | Core GraphQL September 2026 engine, native EDN schema, Malli opt-in overlay, SDL input/export, Plan IR (`grafir/explain`), Trusted Documents, Lean 4 verified kernel (`grafir.generated.*`), per-level batching executor, Ring HTTP handler. Zero JDBC dependencies. |
+| `io.github.conao3/grafir` | Core GraphQL September 2026 engine, native EDN schema, Malli overlay (`:expose`, `:exclude`, `{:grafir/exclude true}`), SDL input/export, Plan IR (`grafir/explain`), Trusted Documents, Lean 4 verified kernel (`grafir.generated.*`), per-level batching executor, Ring HTTP handler. Zero JDBC dependencies. |
 | `io.github.conao3/grafir-pg` | PostgreSQL read-query adapter over `next.jdbc`: per-level batch SQL, per-parent Top-N (`LATERAL`), row-level `WHERE` and silent column `:mask` authorization, consistent read snapshot and mutation transaction handoff. |
 
 ## Verification and Trusted Computing Base

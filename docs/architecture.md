@@ -98,9 +98,9 @@ A schema map defines `:types`, `:scalars`, `:directives`, `:adapters`, `:auth-mo
 
 Type expressions use `:Int`, `:Float`, `:String`, `:Boolean`, `:ID`, named type keywords (`:User`), `[:non-null T]`, and `[:list T]`.
 
-### Malli Opt-in Overlay (`grafir.schema.malli`)
+### Malli Schema Overlay (`grafir.schema.malli`)
 
-Objects specify `:malli/ref <registry-key>` and a mandatory `:expose [<kw> ...]` allowlist. Standard types map deterministically (`[:maybe T]` -> nullable, non-maybe -> `[:non-null T]`, `:string` -> `:String`, `:boolean` -> `:Boolean`, `:double` -> `:Float`, `:gql/int32` -> `:Int`, `:gql/id` -> `:ID`, `[:enum ...]` -> GraphQL enum, `[:vector T]` / `[:sequential T]` -> `[:list T]`). Callers may register custom `:type-mappers` (e.g. `:uuid` -> `:ID`, `:inst` -> `:DateTime`, unwrapping `:and` refinements). Any unmapped/unmappable construct (`:map-of`, `:multi`, `:fn`, invalid enum names) fails at compile time.
+Objects specify `:malli/ref <registry-key>` and control exposed fields in one of four ways: `:expose [<kw> ...]` (allowlist; Malli fields configured under `:fields` are exposed automatically without repeating them in `:expose`), `:exclude [<kw> ...]` (denylist), Malli entry or schema metadata `{:grafir/exclude true}`, or omitting both `:expose` and `:exclude` to expose all non-excluded Malli map keys. Specifying both `:expose` and `:exclude`, referencing missing keys, or exposing/configuring an excluded key fails at compile time. Standard types map deterministically (`[:maybe T]` -> nullable, non-maybe -> `[:non-null T]`, `:string` -> `:String`, `:boolean` -> `:Boolean`, `:double` -> `:Float`, `:gql/int32` -> `:Int`, `:gql/id` -> `:ID`, `[:enum ...]` -> GraphQL enum, `[:vector T]` / `[:sequential T]` -> `[:list T]`). Callers may register custom `:type-mappers` (e.g. `:uuid` -> `:ID`, `:inst` -> `:DateTime`, unwrapping `:and` refinements). Any unmapped/unmappable exposed construct (`:map-of`, `:multi`, `:fn`, invalid enum names) fails at compile time.
 
 ### GraphQL SDL Frontend and Printer (`grafir.schema.sdl`, `grafir.gql.sdl-printer`)
 
