@@ -151,3 +151,30 @@
       (let [res (exec/execute s "{ a: slow b: slow }" {:timeout-ms 15})]
         (is (seq (:errors res)))
         (is (some #(= "TIMEOUT" (get-in % [:extensions :code])) (:errors res)))))))
+
+
+(deftest interface-field-uses-per-implementor-resolver
+  (let [s (schema/compile-schema
+            {:auth-mode :permissive
+             :types {:Pet {:kind :interface
+                           :fields {:name {:type [:non-null :String]}}}
+                     :Dog {:interfaces [:Pet]
+                           :fields {:name {:type [:non-null :String]
+                                           :resolve (fn [_ _ _] "dog")}}}
+                     :Cat {:interfaces [:Pet]
+                           :fields {:name {:type [:non-null :String]
+                                           :resolve (fn [_ _ _] "cat")}}}
+                     :Bird {:interfaces [:Pet]
+                            :fields {:name {:type [:non-null :String]}}}
+                     :Query {:fields {:pets {:type [:non-null [:list [:non-null :Pet]]]
+                                             :resolve (fn [_ _ _]
+                                                        [{:__typename "Dog"}
+                                                         {:__typename "Cat"}])}
+                                      :birdThenDog {:type [:non-null [:list [:non-null :Pet]]]
+                                                    :resolve (fn [_ _ _]
+                                                               [{:__typename "Bird" :name "kiwi"}
+                                                                {:__typename "Dog" :name "fallback"}])}}}}})]
+    (is (= {:data {:pets [{:name "dog"} {:name "cat"}]}}
+           (exec/execute s "{ pets { name } }")))
+    (is (= {:data {:birdThenDog [{:name "kiwi"} {:name "dog"}]}}
+           (exec/execute s "{ birdThenDog { name } }")))))

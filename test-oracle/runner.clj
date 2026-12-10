@@ -61,6 +61,11 @@
           :tags ["graphql" "clojure"]}})
 
 
+(def ^:private pets-data
+  [{:__typename "Dog" :name "Rex" :owner-id "u-alice"}
+   {:__typename "Cat" :name "Mittens" :owner-id "u-bob"}])
+
+
 (defn- build-schema
   [mutation-counter]
   (grafir/compile-schema
@@ -89,7 +94,7 @@
 
       :Role
       {:kind :enum
-       :values [:ADMIN :EDITOR :MEMBER]}
+       :values [:ADMIN :EDITOR :MEMBER {:name :GUEST :deprecation-reason "No guest role"}]}
 
       :Node
       {:kind :interface
@@ -101,7 +106,11 @@
 
       :BrokenBox
       {:kind :object
-       :fields {:mustExist {:type [:non-null :String]}}}
+       :fields {:mustExist {:type [:non-null :String]
+                            :args {:legacy {:type :Boolean :deprecation-reason "Unused"}
+                                   :mode {:type :String}}}
+                :oldLabel {:type :String
+                           :deprecation-reason "Use mustExist"}}}
 
       :User
       {:kind :object
@@ -135,9 +144,31 @@
       {:kind :union
        :members [:User :Article]}
 
+      :Pet
+      {:kind :interface
+       :fields {:name {:type [:non-null :String]}
+                :owner {:type [:non-null :User]}}}
+
+      :Dog
+      {:kind :object
+       :interfaces [:Pet]
+       :fields {:name {:type [:non-null :String]}
+                :owner {:type [:non-null :User]
+                        :resolve (fn [_ _ p]
+                                   (get users-data (:owner-id p)))}}}
+
+      :Cat
+      {:kind :object
+       :interfaces [:Pet]
+       :fields {:name {:type [:non-null :String]}
+                :owner {:type [:non-null :User]
+                        :resolve (fn [_ _ p]
+                                   (get users-data (:owner-id p)))}}}
+
       :UserFilter
       {:kind :input-object
        :fields {:role {:type :Role}
+                :legacyFlag {:type :Boolean :deprecation-reason "Removed"}
                 :minNameLen {:type :Int :default 0}
                 :joinedAfter {:type :Date}}}
 
@@ -158,6 +189,8 @@
        :fields
        {:ping {:type [:non-null :String]
                :resolve (fn [_ _ _] "pong")}
+        :pets {:type [:non-null [:list [:non-null :Pet]]]
+               :resolve (fn [_ _ _] pets-data)}
         :user {:type :User
                :args {:id {:type [:non-null :ID]}}
                :resolve (fn [_ {:keys [id]} _]

@@ -439,6 +439,45 @@
     (dissoc node :shape-children)))
 
 
+(defn- type-matches-conditions?
+  [all-types concrete-type sf]
+  (if-let [conds (seq (:type-conditions sf))]
+    (every? #(type-matches-condition? all-types concrete-type %) conds)
+    (type-matches-condition? all-types concrete-type (:type-condition sf))))
+
+
+(defn- merge-static-auth
+  [a b]
+  (cond
+    (or (= :deny a) (= :deny b)) :deny
+    (or (= :mask a) (= :mask b)) :mask
+    :else :allow))
+
+
+(defn- merge-applicable-shape-fields
+  [shape-fields]
+  (let [{:keys [order by-key]}
+        (reduce
+          (fn [{:keys [order by-key] :as acc} sf]
+            (let [rkey (:response-key sf)]
+              (if (contains? by-key rkey)
+                (update-in acc [:by-key rkey]
+                           (fn [existing]
+                             (cond-> (assoc existing
+                                            :static-auth (merge-static-auth (:static-auth existing)
+                                                                            (:static-auth sf)))
+                               (seq (:children sf))
+                               (update :children (fnil into []) (:children sf))
+
+                               (not (:internal? sf))
+                               (assoc :internal? false))))
+                {:order (conj order rkey)
+                 :by-key (assoc by-key rkey sf)})))
+          {:order [] :by-key {}}
+          shape-fields)]
+    (mapv by-key order)))
+
+
 (defn- execute-instances-level-by-level
   "Executes a vector of object instances at the current level, batching all
    sibling field resolutions across instances before recursing to the next level.
@@ -452,14 +491,15 @@
           batch-groups (volatile! {})
           batch-order (volatile! [])]
       (doseq [{:keys [id parent-val concrete-type path shape-fields]} instances]
-        (let [applicable (filterv #(type-matches-condition? all-types concrete-type (:type-condition %))
-                                  shape-fields)
+        (let [applicable (->> shape-fields
+                              (filter #(type-matches-conditions? all-types concrete-type %))
+                              (merge-applicable-shape-fields))
               decisions (mapv (fn [sf]
                                 (let [fdef (lookup-schema-field-def all-types concrete-type sf)
                                       decision (eval-dynamic-auth schema ctx parent-val sf fdef)
                                       fpath (conj path (:response-name sf))]
                                   (when (= :allow decision)
-                                    (let [bkey [(:step/id sf) (:parent-type sf) (:field-name sf) (:args sf) (:meta-field? sf)]]
+                                    (let [bkey [(:step/id sf) concrete-type (:parent-type sf) (:field-name sf) (:args sf) (:meta-field? sf)]]
                                       (when-not (contains? @batch-groups bkey)
                                         (vswap! batch-order conj bkey))
                                       (vswap! batch-groups update bkey (fnil conj [])
@@ -487,7 +527,7 @@
             child-collector (volatile! [])
             level-nodes-by-id
             (reduce
-              (fn [acc {:keys [id]}]
+              (fn [acc {:keys [id concrete-type]}]
                 (let [entries (get @inst-fields id)
                       nodes (mapv (fn [{:keys [sf decision path]}]
                                     (let [rkey (:response-key sf)
@@ -509,7 +549,7 @@
                                          :null? true}
 
                                         :allow
-                                        (let [bkey [(:step/id sf) (:parent-type sf) (:field-name sf) (:args sf) (:meta-field? sf)]
+                                        (let [bkey [(:step/id sf) concrete-type (:parent-type sf) (:field-name sf) (:args sf) (:meta-field? sf)]
                                               res (get resolved-values [id bkey])]
                                           (if (:ok? res)
                                             (build-value-node
