@@ -89,7 +89,7 @@
 
       :Role
       {:kind :enum
-       :values [:ADMIN :EDITOR :MEMBER]}
+       :values [:ADMIN :EDITOR :MEMBER {:name :GUEST :deprecation-reason "No guest role"}]}
 
       :Node
       {:kind :interface
@@ -101,7 +101,11 @@
 
       :BrokenBox
       {:kind :object
-       :fields {:mustExist {:type [:non-null :String]}}}
+       :fields {:mustExist {:type [:non-null :String]
+                            :args {:legacy {:type :Boolean :deprecation-reason "Unused"}
+                                   :mode {:type :String}}}
+                :oldLabel {:type :String
+                           :deprecation-reason "Use mustExist"}}}
 
       :User
       {:kind :object
@@ -138,6 +142,7 @@
       :UserFilter
       {:kind :input-object
        :fields {:role {:type :Role}
+                :legacyFlag {:type :Boolean :deprecation-reason "Removed"}
                 :minNameLen {:type :Int :default 0}
                 :joinedAfter {:type :Date}}}
 
