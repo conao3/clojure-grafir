@@ -47,9 +47,26 @@
                  :default nil}}})
 
 
+(defn- check-deadline!
+  [deadline-ns]
+  (when (Thread/interrupted)
+    (throw (ex-info "Execution cancelled"
+                    {:grafir/error-kind :cancelled
+                     :grafir/public? true
+                     :extensions {:code "CANCELLED"}})))
+  (when (and deadline-ns (> (System/nanoTime) (long deadline-ns)))
+    (throw (ex-info "Execution timed out"
+                    {:grafir/error-kind :timeout
+                     :grafir/public? true
+                     :extensions {:code "TIMEOUT"}}))))
+
+
 (defn- make-ctx
   [compiled-schema doc opts]
-  (let [{:keys [max-depth max-aliases max-errors]} (merge default-opts opts)
+  (let [{:keys [max-depth max-aliases max-errors deadline-ns timeout-ms]} (merge default-opts opts)
+        eff-deadline (or deadline-ns
+                         (when (some? timeout-ms)
+                           (+ (System/nanoTime) (* (long timeout-ms) 1000000))))
         all-types (introspection/all-types compiled-schema)]
     {:schema compiled-schema
      :all-types all-types
@@ -58,6 +75,7 @@
      :max-depth max-depth
      :max-aliases max-aliases
      :max-errors max-errors
+     :deadline-ns eff-deadline
      :errors (volatile! [])
      :alias-count (volatile! 0)
      :alias-limit-reported? (volatile! false)
@@ -461,10 +479,12 @@
 
 
 (defn- collect-fields-for-merge
-  [vctx parent-type-kw sel-set visited-frags]
+  [vctx parent-type-kw sel-set seen-frags]
+  (check-deadline! (:deadline-ns vctx))
   (let [fragments @(:fragments vctx)]
     (reduce
       (fn [acc sel]
+        (check-deadline! (:deadline-ns vctx))
         (case (:kind sel)
           :field
           (let [fdef (lookup-field vctx parent-type-kw (:name sel))]
@@ -477,17 +497,19 @@
           (let [next-type (if-let [tc (:type-condition sel)]
                             (keyword tc)
                             parent-type-kw)]
-            (into acc (collect-fields-for-merge vctx next-type (:selection-set sel) visited-frags)))
+            (into acc (collect-fields-for-merge vctx next-type (:selection-set sel) seen-frags)))
 
           :fragment-spread
           (let [fname (:name sel)]
-            (if (contains? visited-frags fname)
+            (if (contains? @seen-frags fname)
               acc
               (if-let [frag (get fragments fname)]
-                (into acc (collect-fields-for-merge vctx
-                                                    (keyword (:type-condition frag))
-                                                    (:selection-set frag)
-                                                    (conj visited-frags fname)))
+                (do
+                  (vswap! seen-frags conj fname)
+                  (into acc (collect-fields-for-merge vctx
+                                                      (keyword (:type-condition frag))
+                                                      (:selection-set frag)
+                                                      seen-frags)))
                 acc)))
 
           acc))
@@ -498,7 +520,8 @@
 (defn- validate-overlapping-fields!
   [vctx parent-type-kw sel-set]
   (when sel-set
-    (let [entries (collect-fields-for-merge vctx parent-type-kw sel-set #{})
+    (check-deadline! (:deadline-ns vctx))
+    (let [entries (collect-fields-for-merge vctx parent-type-kw sel-set (volatile! #{}))
           grouped (group-by :response-name entries)
           all-types (:all-types vctx)]
       (doseq [[rname group] grouped
@@ -551,14 +574,16 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- validate-selection-set!
-  [vctx parent-type-kw sel-set depth visited-frags var-usages used-frags]
+  [vctx parent-type-kw sel-set depth visited-frags validated-frags var-usages used-frags]
   (when sel-set
+    (check-deadline! (:deadline-ns vctx))
     (let [fragments @(:fragments vctx)
           all-types (:all-types vctx)
           max-depth (:max-depth vctx)
           max-aliases (:max-aliases vctx)]
       (validate-overlapping-fields! vctx parent-type-kw sel-set)
       (doseq [sel (:selections sel-set)]
+        (check-deadline! (:deadline-ns vctx))
         (case (:kind sel)
           :field
           (let [fname (:name sel)
@@ -595,7 +620,7 @@
 
                     (composite-kind? return-kind)
                     (if sub-sel
-                      (validate-selection-set! vctx return-named sub-sel next-depth visited-frags var-usages used-frags)
+                      (validate-selection-set! vctx return-named sub-sel next-depth visited-frags validated-frags var-usages used-frags)
                       (add-error! vctx
                                   (str "Field '" fname "' of type '" (name return-named)
                                        "' must have a selection of subfields")
@@ -625,8 +650,8 @@
                                 (:loc sel))
 
                     :else
-                    (validate-selection-set! vctx target-type-kw (:selection-set sel) depth visited-frags var-usages used-frags)))
-                (validate-selection-set! vctx parent-type-kw (:selection-set sel) depth visited-frags var-usages used-frags))))
+                    (validate-selection-set! vctx target-type-kw (:selection-set sel) depth visited-frags validated-frags var-usages used-frags)))
+                (validate-selection-set! vctx parent-type-kw (:selection-set sel) depth visited-frags validated-frags var-usages used-frags))))
 
           :fragment-spread
           (let [fname (:name sel)
@@ -644,9 +669,12 @@
                                   (str "Fragment '" fname "' cannot be spread here as objects of type '"
                                        (name parent-type-kw) "' can never be of type '" (:type-condition frag) "'")
                                   sloc))
-                    (when-not (contains? visited-frags fname)
-                      (validate-selection-set! vctx frag-type-kw (:selection-set frag) depth
-                                               (conj visited-frags fname) var-usages used-frags)))))
+                    (let [cache-key [fname depth]]
+                      (when (and (not (contains? visited-frags fname))
+                                 (not (contains? @validated-frags cache-key)))
+                        (vswap! validated-frags conj cache-key)
+                        (validate-selection-set! vctx frag-type-kw (:selection-set frag) depth
+                                                 (conj visited-frags fname) validated-frags var-usages used-frags))))))
               (add-error! vctx (str "Unknown fragment '" fname "'") sloc)))
 
           nil)))))
@@ -710,7 +738,7 @@
         (validate-directives! vctx (:directives op) (op-directive-location op-type) var-usages)
         ;; Validate selection set against root type
         (if-let [root-type (op-root-type (:schema vctx) op-type)]
-          (validate-selection-set! vctx root-type (:selection-set op) 0 #{} var-usages used-frags)
+          (validate-selection-set! vctx root-type (:selection-set op) 0 #{} (volatile! #{}) var-usages used-frags)
           (add-error! vctx (str "Schema is not configured for " (name op-type) " operations") op-loc))
         ;; Check all variable uses defined & in allowed positions
         (let [defined @var-defs

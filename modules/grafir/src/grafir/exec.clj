@@ -760,7 +760,9 @@
                                :else query-or-plan)
                          _ (when-not trusted?
                              (let [vt0 (now-ns)
-                                   errs (validate/validate-document compiled-schema doc limits)]
+                                   val-opts (cond-> (or limits {})
+                                              deadline-ns (assoc :deadline-ns deadline-ns))
+                                   errs (validate/validate-document compiled-schema doc val-opts)]
                                (emit! on-event {:event :validate
                                                 :duration-ms (elapsed-ms vt0)
                                                 :error-count (count errs)})
@@ -776,7 +778,8 @@
                                           :operation-name operation-name
                                           :ctx ctx
                                           :limits limits
-                                          :max-cost max-cost})]
+                                          :max-cost max-cost
+                                          :deadline-ns deadline-ns})]
                      (emit! on-event {:event :plan
                                       :duration-ms (elapsed-ms pl-t0)
                                       :cost-bound (:plan/cost-bound p)

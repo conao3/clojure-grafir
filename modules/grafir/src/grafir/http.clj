@@ -237,18 +237,21 @@
 
 
 (defn- compute-request-plan
-  [schema {:keys [trusted-store trusted-only? max-cost limits context-fn on-plan]} request]
+  [schema {:keys [trusted-store trusted-only? max-cost limits timeout-ms context-fn on-plan]} request]
   (let [gql-req (parse-graphql-request request)
         doc-input (resolve-document-input {:trusted-store trusted-store
                                            :trusted-only? trusted-only?}
                                           gql-req)
         ctx (if (fn? context-fn) (context-fn request) {})
+        deadline-ns (when (some? timeout-ms)
+                      (+ (System/nanoTime) (* (long timeout-ms) 1000000)))
         compiled-plan (plan/explain schema doc-input
                                     {:variables (:variables gql-req)
                                      :operation-name (:operation-name gql-req)
                                      :ctx ctx
                                      :limits limits
-                                     :max-cost max-cost})]
+                                     :max-cost max-cost
+                                     :deadline-ns deadline-ns})]
     (when (and (= :get (:request-method request))
                (= :mutation (get-in compiled-plan [:plan/operation :type])))
       (throw (ex-info "Mutations are not allowed over HTTP GET"
