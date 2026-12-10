@@ -258,10 +258,47 @@
                        :schema-form (m/form schema)})))))
 
 
+(defn- safe-deref
+  [schema]
+  (try
+    (let [derefed (m/deref schema)]
+      (when (and derefed (not= derefed schema))
+        derefed))
+    (catch Exception _
+      nil)))
+
+
+(defn- schema-excluded-by-meta?
+  ([schema]
+   (schema-excluded-by-meta? schema #{}))
+  ([schema visited]
+   (when (some? schema)
+     (or (true? (:grafir/exclude (m/properties schema)))
+         (case (m/type schema)
+           (:maybe :and)
+           (recur (first (m/children schema)) visited)
+
+           :ref
+           (let [ref-key (first (m/children schema))
+                 visit-key [:ref ref-key]]
+             (when-not (contains? visited visit-key)
+               (when-let [derefed (safe-deref schema)]
+                 (recur derefed (conj visited visit-key)))))
+
+           :malli.core/schema
+           (let [visit-key [:schema (m/form schema)]]
+             (when-not (contains? visited visit-key)
+               (when-let [derefed (safe-deref schema)]
+                 (recur derefed (conj visited visit-key)))))
+
+           false)))))
+
+
 (defn- entry-excluded-by-meta?
   [{:keys [props schema]}]
-  (or (true? (:grafir/exclude props))
-      (true? (:grafir/exclude (m/properties schema)))))
+  (boolean
+    (or (true? (:grafir/exclude props))
+        (schema-excluded-by-meta? schema))))
 
 
 (defn expand-object
