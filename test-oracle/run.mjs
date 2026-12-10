@@ -614,6 +614,12 @@ const testCases = [
     query:
       'mutation { a: recordStep(label: "A") { step label } b: failStep(label: "B") { step label } c: recordStep(label: "C") { step label } }',
   },
+  {
+    id: 'exec-field-order-ten-fields',
+    kind: 'exec',
+    query:
+      '{ zebra: ping mango: ping alpha: ping delta: ping echo: ping bravo: ping kilo: ping juliet: ping hotel: ping foxtrot: ping }',
+  },
 ];
 
 function canonicalize(value) {
@@ -632,6 +638,10 @@ function canonicalize(value) {
 
 function deepEqual(a, b) {
   return JSON.stringify(canonicalize(a)) === JSON.stringify(canonicalize(b));
+}
+
+function deepEqualOrdered(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 function extractErrorPaths(result) {
@@ -718,7 +728,7 @@ for (const tc of testCases) {
     if (jsHasErr || grHasErr) {
       ok = false;
       reason = `Expected no errors (jsErrors=${jsHasErr}, grafirErrors=${grHasErr})`;
-    } else if (!deepEqual(jsRes.data, grRes.data)) {
+    } else if (!deepEqualOrdered(jsRes.data, grRes.data)) {
       ok = false;
       reason = 'Data mismatch';
     }
@@ -738,7 +748,7 @@ for (const tc of testCases) {
   } else if (tc.kind === 'exec') {
     const jsPaths = extractErrorPaths(jsRes);
     const grPaths = extractErrorPaths(grRes);
-    if (!deepEqual(jsRes.data, grRes.data)) {
+    if (!deepEqualOrdered(jsRes.data, grRes.data)) {
       ok = false;
       reason = 'Data mismatch';
     } else if (!deepEqual(jsPaths, grPaths)) {
