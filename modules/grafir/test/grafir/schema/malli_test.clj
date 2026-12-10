@@ -203,3 +203,36 @@
                :types {:Bad {:malli/ref :domain/bad :expose [:x]}
                        :Query {:fields {:b {:type :Bad}}}}}))
           (str "Expected unmappable schema to throw: " (pr-str bad-schema))))))
+
+
+(deftest exclude-metadata-through-maybe
+  (let [compiled (schema/compile-schema
+                   {:malli/registry
+                    {:domain/u [:map
+                                [:id :gql/id]
+                                [:token [:maybe [:string {:grafir/exclude true}]]]
+                                [:andSecret [:and [:string {:grafir/exclude true}] [:fn string?]]]
+                                [:nested [:maybe [:and [:string {:grafir/exclude true}] [:fn string?]]]]]}
+                    :types {:U {:malli/ref :domain/u}
+                            :Query {:fields {:u {:type :U}}}}})]
+    (is (= [:non-null :ID] (:type (schema/get-field compiled :U :id))))
+    (is (nil? (schema/get-field compiled :U :token)))
+    (is (nil? (schema/get-field compiled :U :andSecret)))
+    (is (nil? (schema/get-field compiled :U :nested)))))
+
+
+(deftest exclude-metadata-through-registry-ref
+  (let [compiled (schema/compile-schema
+                   {:malli/registry
+                    {:domain/secret [:string {:grafir/exclude true}]
+                     :domain/u [:map
+                                [:id :gql/id]
+                                [:token :domain/secret]
+                                [:optToken [:maybe :domain/secret]]
+                                [:refToken [:ref :domain/secret]]]}
+                    :types {:U {:malli/ref :domain/u}
+                            :Query {:fields {:u {:type :U}}}}})]
+    (is (= [:non-null :ID] (:type (schema/get-field compiled :U :id))))
+    (is (nil? (schema/get-field compiled :U :token)))
+    (is (nil? (schema/get-field compiled :U :optToken)))
+    (is (nil? (schema/get-field compiled :U :refToken)))))
