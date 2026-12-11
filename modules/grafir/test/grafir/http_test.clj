@@ -225,3 +225,95 @@
                          :body (json/write-str {:query "{ v }"})})]
       (is (= {:data {:v "ok"}} (parse-body resp)))
       (is (= {:static 1 :tenant "t1" :uid "u1"} (select-keys @seen [:static :tenant :uid]))))))
+
+
+(defn- timeout-probe-schema
+  [seen]
+  (schema/compile-schema
+    {:auth-mode :permissive
+     :adapters {:mem (reify grafir.adapter/DataSourceAdapter
+                       (compile-type [_ _ _ _] nil)
+
+                       (compile-field [_ _ _ _ _] nil)
+
+                       (validate-plan-field [_ _ _ _] :ok)
+
+                       (plan-step
+                         [_ ctx]
+                         {:step/id (:step/id ctx)
+                          :step/level (:step/level ctx)
+                          :step/depends-on (:step/depends-on ctx)
+                          :step/kind :mem/get})
+
+                       (execute-step
+                         [_ exec-ctx _ _]
+                         (swap! seen conj (:timeout-ms exec-ctx))
+                         "ok"))}
+     :types {:Query {:fields {:v {:type :String :adapter :mem}}}}}))
+
+
+(defn- post-query
+  ([body]
+   (post-query body {}))
+  ([body extra]
+   (merge {:request-method :post
+           :headers {"content-type" "application/json"}
+           :body (json/write-str body)}
+          extra)))
+
+
+(deftest dynamic-timeout-test
+  (testing ":timeout-ms-fn resolves the budget per request"
+    (let [seen (atom [])
+          budgets (atom [5000 9000])
+          handler (http/ring-handler {:schema (timeout-probe-schema seen)
+                                      :timeout-ms 100000
+                                      :timeout-ms-fn (fn [_]
+                                                       (let [b (first @budgets)]
+                                                         (swap! budgets rest)
+                                                         b))})]
+      (is (= {:data {:v "ok"}} (parse-body (handler (post-query {:query "{ v }"})))))
+      (is (= {:data {:v "ok"}} (parse-body (handler (post-query {:query "{ v }"})))))
+      (let [[a b] @seen]
+        (is (< 4000 (long a) 5001))
+        (is (< 8000 (long b) 9001)))))
+
+  (testing ":timeout-ms-fn takes precedence over :grafir/timeout-ms, which takes precedence over :timeout-ms"
+    (let [seen (atom [])
+          s (timeout-probe-schema seen)
+          by-fn (http/ring-handler {:schema s :timeout-ms 100000 :timeout-ms-fn (constantly 3000)})
+          fn-nil (http/ring-handler {:schema s :timeout-ms 100000 :timeout-ms-fn (constantly nil)})
+          static (http/ring-handler {:schema s :timeout-ms 100000})]
+      (by-fn (post-query {:query "{ v }"} {:grafir/timeout-ms 7000}))
+      (fn-nil (post-query {:query "{ v }"} {:grafir/timeout-ms 7000}))
+      (static (post-query {:query "{ v }"}))
+      (let [[a b c] @seen]
+        (is (< 2000 (long a) 3001))
+        (is (< 6000 (long b) 7001))
+        (is (< 99000 (long c) 100001)))))
+
+  (testing "a dynamic-only timeout reaches every operation of a batch"
+    (let [seen (atom [])
+          handler (http/ring-handler {:schema (timeout-probe-schema seen)
+                                      :allow-batch? true
+                                      :timeout-ms-fn (constantly 4000)})
+          resp (handler (post-query [{:query "{ v }"} {:query "{ v }"}]))]
+      (is (= [{:data {:v "ok"}} {:data {:v "ok"}}] (parse-body resp)))
+      (is (= 2 (count @seen)))
+      (is (every? #(< 3000 (long %) 4001) @seen))))
+
+  (testing "a request already planned by wrap-plan executes under the dynamic timeout"
+    (let [seen (atom [])
+          s (timeout-probe-schema seen)
+          opts {:schema s :timeout-ms-fn (constantly 6000)}
+          handler ((http/wrap-plan s opts) (http/ring-handler opts))]
+      (is (= {:data {:v "ok"}} (parse-body (handler (post-query {:query "{ v }"})))))
+      (is (< 5000 (long (first @seen)) 6001))))
+
+  (testing "an exhausted budget answers TIMEOUT without running adapter steps"
+    (let [seen (atom [])
+          handler (http/ring-handler {:schema (timeout-probe-schema seen)
+                                      :timeout-ms-fn (constantly -5)})
+          body (parse-body (handler (post-query {:query "{ v }"})))]
+      (is (= "TIMEOUT" (get-in body [:errors 0 :extensions :code])))
+      (is (empty? @seen)))))

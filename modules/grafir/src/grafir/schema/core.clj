@@ -658,6 +658,60 @@
                                :arg aname})))))))))
 
 
+(defn- namespaced-adapter-keys
+  "Returns the registered adapter keys k for which type-def carries a
+   type-level key in namespace (name k), such as :mem/table for :mem."
+  [adapters type-def]
+  (let [nss (into #{} (keep #(when (keyword? %) (namespace %))) (keys type-def))]
+    (into #{} (filter #(and (keyword? %) (contains? nss (name %)))) (keys adapters))))
+
+
+(defn- referencing-adapter-keys
+  "Returns a map from type keyword to the set of registered adapter keys bound
+   to a field (directly or through its parent type) whose named type is that
+   type. Malformed definitions are skipped here and rejected later."
+  [adapters raw-types]
+  (reduce-kv
+    (fn [acc _ tdef]
+      (if-not (and (map? tdef) (map? (:fields tdef)))
+        acc
+        (reduce-kv
+          (fn [acc _ fdef]
+            (let [ak (when (map? fdef)
+                       (if (contains? fdef :adapter) (:adapter fdef) (:adapter tdef)))
+                  target (when (map? fdef) (unwrap-type (:type fdef)))]
+              (if (and (contains? adapters ak) (keyword? target))
+                (update acc target (fnil conj #{}) ak)
+                acc)))
+          acc
+          (:fields tdef))))
+    {}
+    raw-types))
+
+
+(defn- inferred-type-adapters
+  "Returns a map from object type keyword to the adapter key inferred for a
+   type without an explicit :adapter. A type carrying type-level keys in the
+   namespace of exactly one registered adapter is bound to it. Otherwise a type
+   that is the named type of fields bound to exactly one adapter is bound to
+   that adapter. Ambiguous types stay unbound."
+  [adapters raw-types]
+  (if (empty? adapters)
+    {}
+    (let [refs (referencing-adapter-keys adapters raw-types)]
+      (into {}
+            (keep (fn [[tk tdef]]
+                    (when (and (map? tdef)
+                               (not (contains? tdef :adapter))
+                               (= :object (infer-type-kind tdef)))
+                      (let [by-ns (namespaced-adapter-keys adapters tdef)
+                            by-ref (get refs tk #{})
+                            candidates (if (seq by-ns) by-ns by-ref)]
+                        (when (= 1 (count candidates))
+                          [tk (first candidates)])))))
+            raw-types))))
+
+
 (defn compile-schema
   "Compiles and validates a native Clojure EDN schema definition.
    Returns a normalized compiled schema map with resolver functions intact."
@@ -744,10 +798,12 @@
              :generated-types {}}
             raw-types)
           all-raw-types (merge generated-types expanded-types)
+          inferred-adapters (inferred-type-adapters adapters all-raw-types)
           schema-opts {:auth-mode auth-mode
                        :default-list-max default-list-max
                        :policies policies
-                       :adapters adapters}
+                       :adapters adapters
+                       :all-types all-raw-types}
           field-ctx {:policies policies
                      :query-type query-type
                      :mutation-type mutation-type
@@ -784,7 +840,9 @@
                                               (map (fn [[fk fdef]]
                                                      [fk (normalize-field tk tdef fk fdef field-ctx)]))
                                               (:fields tdef))
-                                 adapter-key (:adapter tdef)
+                                 adapter-key (if (contains? tdef :adapter)
+                                               (:adapter tdef)
+                                               (get inferred-adapters tk))
                                  base-type (cond-> {:name tk
                                                     :kind :object
                                                     :description (:description tdef)

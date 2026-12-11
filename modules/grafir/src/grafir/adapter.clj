@@ -13,12 +13,21 @@
   (compile-type
     [adapter type-name type-def schema-opts]
     "Validate and enrich a type definition at schema compile time.
-     Returns adapter-specific metadata to attach to the compiled type.")
+     Returns adapter-specific metadata to attach to the compiled type.
+
+     Called for every :object type bound to the adapter: explicitly through
+     :adapter, or, without an :adapter key, when the type carries type-level
+     keys in the adapter key's namespace or is the named type of fields bound
+     to the adapter. schema-opts carries :auth-mode, :default-list-max,
+     :policies, :adapters, and :all-types (every raw type definition).")
 
   (compile-field
     [adapter type-name field-name field-def schema-opts]
     "Validate and enrich a field definition at schema compile time.
-     Returns adapter-specific metadata to attach to the compiled field.")
+     Returns adapter-specific metadata to attach to the compiled field.
+
+     schema-opts :all-types maps every type keyword to its raw definition
+     (adapter keys at top level), for cross-type compile-time validation.")
 
   (validate-plan-field
     [adapter field-ir args auth-meta]
@@ -201,7 +210,12 @@
   (read-field-value
     [adapter field-info parent-val]
     "Returns the value of a field read from parent-val. field-info is
-     {:field-name kw :field-def compiled-field-def :parent-type kw}."))
+     {:field-name kw :field-def compiled-field-def :parent-type kw
+      :parent-type-def compiled-parent-type-def}.
+
+     grafir also calls it to read the parent key of a :step/batch? child step
+     when the parent record lacks a plain value under :step/batch-parent-key
+     that keys the batch result."))
 
 
 (defn field-value-adapter?

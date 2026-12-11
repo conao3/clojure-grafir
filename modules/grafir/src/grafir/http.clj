@@ -445,6 +445,18 @@
     (+ (System/nanoTime) (* (long timeout-ms) 1000000))))
 
 
+(defn- request-timeout-ms
+  "Resolves the timeout budget for one request. Precedence: a non-nil result
+   of (:timeout-ms-fn opts), then :grafir/timeout-ms on the Ring request,
+   then the static (:timeout-ms opts)."
+  [{:keys [timeout-ms timeout-ms-fn]} request]
+  (let [dynamic (when (fn? timeout-ms-fn) (timeout-ms-fn request))]
+    (cond
+      (some? dynamic) dynamic
+      (some? (:grafir/timeout-ms request)) (:grafir/timeout-ms request)
+      :else timeout-ms)))
+
+
 (defn- plan-gql-request
   [schema {:keys [trusted-store trusted-only? max-cost limits]} request gql-req ctx deadline-ns]
   (let [doc-input (resolve-document-input {:trusted-store trusted-store
@@ -501,10 +513,10 @@
 
 
 (defn- compute-request-plan
-  [schema {:keys [timeout-ms context-fn on-plan] :as opts} request]
+  [schema {:keys [context-fn on-plan] :as opts} request]
   (let [gql-req (parse-graphql-request request opts)
         ctx (if (fn? context-fn) (context-fn request) {})
-        deadline-ns (deadline-from timeout-ms)]
+        deadline-ns (deadline-from (request-timeout-ms opts request))]
     (if (contains? gql-req :batch)
       (compute-batch-plans schema opts request (:batch gql-req) ctx deadline-ns)
       (let [compiled-plan (plan-gql-request schema opts request gql-req ctx deadline-ns)
@@ -528,7 +540,9 @@
    :grafir/plan and :grafir/cost-bound to the request map, and invokes
    optional (:on-plan opts). With :allow-batch? true a JSON array body
    attaches :grafir/batch (a vector of {:request :plan} or {:request :error})
-   and the summed :grafir/cost-bound instead."
+   and the summed :grafir/cost-bound instead. The planning deadline follows
+   the same :timeout-ms-fn, :grafir/timeout-ms, and :timeout-ms precedence as
+   ring-handler."
   ([schema]
    (wrap-plan schema {}))
   ([schema opts]
@@ -545,7 +559,7 @@
 (defn- execute-batch
   "Executes planned batch entries in order under one shared deadline and
    returns the vector of GraphQL responses."
-  [schema {:keys [timeout-ms on-event on-error wrap-mutation]} entries ctx adapter-ctx deadline-ns]
+  [schema {:keys [on-event on-error wrap-mutation]} entries ctx adapter-ctx deadline-ns]
   (mapv (fn [{p :plan err :error}]
           (if err
             (let [[errors public?] (exec/format-request-errors err)]
@@ -560,7 +574,7 @@
                            :extensions {:code "TIMEOUT"}}]}
                 (exec/execute schema p
                               {:ctx ctx
-                               :timeout-ms (when (some? timeout-ms) remaining)
+                               :timeout-ms remaining
                                :on-event on-event
                                :on-error on-error
                                :wrap-mutation wrap-mutation
@@ -580,6 +594,11 @@
    - :limits        optional DoS limits map
    - :timeout-ms    optional per-request timeout in milliseconds (shared by
                     every operation of a batch)
+   - :timeout-ms-fn optional (fn [request] timeout-ms-or-nil) resolving the
+                    timeout per request; a non-nil result takes precedence
+                    over :grafir/timeout-ms on the Ring request, which takes
+                    precedence over :timeout-ms (for example the remaining
+                    Lambda-Runtime-Deadline-Ms of each AWS Lambda invocation)
    - :context-fn    optional (fn [request] ctx-map)
    - :adapter-ctx   optional static context merged for data-source adapters
    - :adapter-ctx-fn optional (fn [request ctx] adapter-ctx-map), merged over :adapter-ctx
@@ -597,11 +616,13 @@
 
    POST requests must use Content-Type application/json or application/graphql
    (HTTP 415 otherwise), which keeps simple cross-site form posts out."
-  [{:keys [schema timeout-ms on-event on-error adapter-ctx adapter-ctx-fn wrap-mutation] :as opts}]
+  [{:keys [schema on-event on-error adapter-ctx adapter-ctx-fn wrap-mutation] :as opts}]
   (fn [request]
     (let [media-type (negotiate-media-type request)]
       (try
-        (let [enriched (if (or (contains? request :grafir/plan)
+        (let [timeout-ms (request-timeout-ms opts request)
+              opts (assoc opts :timeout-ms timeout-ms :timeout-ms-fn (constantly timeout-ms))
+              enriched (if (or (contains? request :grafir/plan)
                                (contains? request :grafir/batch))
                          request
                          (compute-request-plan schema opts request))

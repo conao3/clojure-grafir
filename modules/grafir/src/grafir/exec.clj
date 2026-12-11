@@ -257,9 +257,33 @@
   (if-let [adp (when field-def (get (:field-readers ectx) (:adapter field-def)))]
     (adapter/read-field-value adp {:field-name field-kw
                                    :field-def field-def
-                                   :parent-type parent-type}
+                                   :parent-type parent-type
+                                   :parent-type-def (get (:all-types ectx) parent-type)}
                               parent-val)
     (default-field-lookup parent-val field-kw)))
+
+
+(defn- batch-parent-key-value
+  "Returns the key of parent-val in an adapter batch result raw-res. The plain
+   value under pk-field wins when raw-res contains it. Otherwise, when
+   pk-field is a field of parent-type whose adapter (or the parent type's
+   adapter) implements grafir.adapter/FieldValueAdapter, the key is read
+   through read-field-value, so aliased keys in raw records resolve too."
+  [ectx raw-res parent-type pk-field parent-val]
+  (let [plain (get parent-val pk-field)]
+    (if (contains? raw-res plain)
+      plain
+      (let [type-def (get (:all-types ectx) parent-type)
+            field-def (get-in type-def [:fields pk-field])
+            adp (when field-def
+                  (get (:field-readers ectx) (or (:adapter field-def) (:adapter type-def))))]
+        (if adp
+          (adapter/read-field-value adp {:field-name pk-field
+                                         :field-def field-def
+                                         :parent-type parent-type
+                                         :parent-type-def type-def}
+                                    parent-val)
+          plain)))))
 
 
 (defn- lookup-schema-field-def
@@ -428,13 +452,13 @@
                                       {:grafir/error-kind :batch-result-mismatch
                                        :step (:step/id step)})))
                     (reduce
-                      (fn [acc [inst-idx sf _ fpath _ parent-val]]
-                        (let [pk (get parent-val pk-field)]
-                          (assoc acc inst-idx
-                                 (try
-                                   {:ok? true :value (check-list-max! sf fpath (get raw-res pk))}
-                                   (catch Exception t
-                                     {:ok? false :value nil :error (mask-exception ectx t fpath step)})))))
+                      (fn [acc [inst-idx sf _ fpath parent-type parent-val]]
+                        (assoc acc inst-idx
+                               (try
+                                 (let [pk (batch-parent-key-value ectx raw-res parent-type pk-field parent-val)]
+                                   {:ok? true :value (check-list-max! sf fpath (get raw-res pk))})
+                                 (catch Exception t
+                                   {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                       {}
                       group))
                   (reduce
