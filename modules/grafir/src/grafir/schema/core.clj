@@ -9,6 +9,7 @@
   (:require
     [grafir.adapter :as adapter]
     [grafir.auth :as auth]
+    [grafir.kernel :as kernel]
     [grafir.schema.malli :as schema-malli]))
 
 
@@ -54,7 +55,6 @@
                          :type [:non-null :Boolean]
                          :description "Included when true."
                          :has-default? false
-                         :default nil
                          :deprecated? false
                          :deprecation-reason nil}}}
    :skip {:name :skip
@@ -65,7 +65,6 @@
                       :type [:non-null :Boolean]
                       :description "Skipped when true."
                       :has-default? false
-                      :default nil
                       :deprecated? false
                       :deprecation-reason nil}}}
    :deprecated {:name :deprecated
@@ -87,7 +86,6 @@
                               :type [:non-null :String]
                               :description "The URL that specifies the behavior of this scalar."
                               :has-default? false
-                              :default nil
                               :deprecated? false
                               :deprecation-reason nil}}}
    :oneOf {:name :oneOf
@@ -115,7 +113,7 @@
                     {:grafir/error :invalid-graphql-name
                      :name nm
                      :context context})))
-  (when (.startsWith (name nm) "__")
+  (when (.startsWith ^String (name nm) "__")
     (throw (ex-info (str "User-defined GraphQL name cannot start with __: " (pr-str nm))
                     {:grafir/error :reserved-graphql-name
                      :name nm
@@ -205,41 +203,9 @@
         :else :object)))
 
 
-(defn- local-has-cycle?
-  "Three-color DFS cycle detection over flat integer-indexed adjacency vector."
-  [adj]
-  (let [n (count adj)
-        color (int-array n)]
-    (letfn [(dfs
-              [u]
-              (aset color u 1)
-              (let [neighbors (nth adj u)]
-                (loop [i 0]
-                  (if (< i (count neighbors))
-                    (let [v (nth neighbors i)
-                          c (aget color v)]
-                      (cond
-                        (= c 1) true
-                        (and (= c 0) (dfs v)) true
-                        :else (recur (inc i))))
-                    (do
-                      (aset color u 2)
-                      false)))))]
-      (loop [i 0]
-        (if (< i n)
-          (if (and (= 0 (aget color i)) (dfs i))
-            true
-            (recur (inc i)))
-          false)))))
-
-
 (defn- has-cycle?
   [adj]
-  (if-let [f (try
-               (requiring-resolve 'grafir.kernel/has-cycle?)
-               (catch Throwable _ nil))]
-    (boolean (f adj))
-    (local-has-cycle? adj)))
+  (kernel/has-cycle? adj))
 
 
 (defn- validate-input-object-cycles!
@@ -302,6 +268,14 @@
       :else false)))
 
 
+(defn field-exposed?
+  "Returns true if a compiled field definition is visible to clients (not an
+   internal helper field and not explicitly unexposed)."
+  [field-def]
+  (and (not (:internal? field-def))
+       (not (false? (:exposed? field-def)))))
+
+
 (defn- normalize-arg
   [arg-kw arg-def context]
   (assert-user-name! arg-kw context)
@@ -320,9 +294,9 @@
              :type t
              :description (:description arg-def)
              :has-default? has-default?
-             :default (when has-default? (:default arg-def))
              :deprecated? deprecated?
              :deprecation-reason (or dep-reason (when deprecated? "No longer supported"))}
+      has-default? (assoc :default (:default arg-def))
       (contains? arg-def :max) (assoc :max (:max arg-def)))))
 
 
@@ -396,7 +370,8 @@
 
 
 (defn- normalize-field
-  [type-name type-def field-kw field-def {:keys [policies auth-mode default-list-max adapters schema-opts]}]
+  [type-name type-def field-kw field-def {:keys [policies auth-mode default-list-max adapters schema-opts
+                                                 query-type mutation-type]}]
   (let [ctx-str (str (name type-name) "." (name field-kw))]
     (assert-user-name! field-kw ctx-str)
     (let [t (validate-type-expr! (:type field-def) ctx-str)
@@ -422,12 +397,24 @@
                          :field-type t})))
       (when (some? auth-rule)
         (auth/validate-rule auth-rule policies))
-      (when (and (= :fail-closed auth-mode)
-                 (nil? auth-rule)
-                 (or (= :Mutation type-name)
-                     (true? (:protected? type-def))))
-        (throw (ex-info (str "Fail-closed authorization: field " ctx-str " requires explicit :auth rule")
+      (when (and (nil? auth-rule)
+                 (case auth-mode
+                   :fail-closed (or (= mutation-type type-name)
+                                    (true? (:protected? type-def)))
+                   :strict (or (= mutation-type type-name)
+                               (= query-type type-name)
+                               (true? (:protected? type-def)))
+                   false))
+        (throw (ex-info (str (if (= :strict auth-mode) "Strict" "Fail-closed")
+                             " authorization: field " ctx-str " requires explicit :auth rule")
                         {:grafir/error :missing-auth
+                         :auth-mode auth-mode
+                         :type type-name
+                         :field field-kw})))
+      (when (and (contains? field-def :deny-code)
+                 (not (string? (:deny-code field-def))))
+        (throw (ex-info (str "Invalid :deny-code on " ctx-str ": must be a string")
+                        {:grafir/error :invalid-deny-code
                          :type type-name
                          :field field-kw})))
       (let [list-max (resolve-list-max type-name field-kw field-def args default-list-max)
@@ -449,6 +436,10 @@
                                 :on-deny on-deny
                                 :requires requires}
                          (some? list-max) (assoc :max list-max)
+                         (true? (:internal? field-def)) (assoc :internal? true)
+                         (false? (:exposed? field-def)) (assoc :exposed? false)
+                         (some? (or (:deny-code field-def) (:deny-code type-def)))
+                         (assoc :deny-code (or (:deny-code field-def) (:deny-code type-def)))
                          (:resolve field-def) (assoc :resolve (:resolve field-def))
                          (:batch-resolve field-def) (assoc :batch-resolve (:batch-resolve field-def))
                          (:directives field-def) (assoc :directives (:directives field-def))
@@ -481,13 +472,13 @@
                           {:grafir/error :invalid-one-of-field
                            :type type-name
                            :field field-kw}))))
-      {:name field-kw
-       :type t
-       :description (:description field-def)
-       :has-default? has-default?
-       :default (when has-default? (:default field-def))
-       :deprecated? deprecated?
-       :deprecation-reason (or dep-reason (when deprecated? "No longer supported"))})))
+      (cond-> {:name field-kw
+               :type t
+               :description (:description field-def)
+               :has-default? has-default?
+               :deprecated? deprecated?
+               :deprecation-reason (or dep-reason (when deprecated? "No longer supported"))}
+        has-default? (assoc :default (:default field-def))))))
 
 
 (defn- normalize-scalar
@@ -680,7 +671,7 @@
         query-type (or (:query-type schema-def) :Query)
         mutation-type (or (:mutation-type schema-def) :Mutation)]
     ;; Validate top-level options
-    (when-not (contains? #{:fail-closed :permissive :open} auth-mode)
+    (when-not (contains? #{:fail-closed :strict :permissive :open} auth-mode)
       (throw (ex-info (str "Invalid :auth-mode: " (pr-str auth-mode))
                       {:grafir/error :invalid-auth-mode
                        :auth-mode auth-mode})))
@@ -733,6 +724,8 @@
                        :policies policies
                        :adapters adapters}
           field-ctx {:policies policies
+                     :query-type query-type
+                     :mutation-type mutation-type
                      :auth-mode auth-mode
                      :default-list-max default-list-max
                      :adapters adapters

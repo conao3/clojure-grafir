@@ -3,6 +3,7 @@
     [clojure.data.json :as json]
     [clojure.string :as str]
     [clojure.test :refer [deftest is testing]]
+    [grafir.adapter]
     [grafir.http :as http]
     [grafir.plan :as plan]
     [grafir.schema.core :as schema]))
@@ -71,10 +72,10 @@
                                     :max-cost 5})]
     (testing "application/graphql-response+json returns HTTP 400 on validation/cost error"
       (let [resp-val (handler {:request-method :post
-                               :headers {"accept" "application/graphql-response+json"}
+                               :headers {"content-type" "application/json" "accept" "application/graphql-response+json"}
                                :body (json/write-str {:query "{ nonexistent }"})})
             resp-cost (handler {:request-method :post
-                                :headers {"accept" "application/graphql-response+json"}
+                                :headers {"content-type" "application/json" "accept" "application/graphql-response+json"}
                                 :body (json/write-str {:query "{ items { id name } }"})})]
         (is (= 400 (:status resp-val)))
         (is (= 400 (:status resp-cost)))
@@ -82,7 +83,7 @@
 
     (testing "application/json returns HTTP 200 on GraphQL validation/cost error"
       (let [resp (handler {:request-method :post
-                           :headers {"accept" "application/json"}
+                           :headers {"content-type" "application/json" "accept" "application/json"}
                            :body (json/write-str {:query "{ nonexistent }"})})]
         (is (= 200 (:status resp)))
         (is (seq (:errors (parse-body resp))))))))
@@ -106,17 +107,121 @@
 
     (testing "rejects ad-hoc query when trusted-only? is true"
       (let [resp (wrapped {:request-method :post
-                           :headers {"accept" "application/graphql-response+json"}
+                           :headers {"content-type" "application/json"
+                                     "accept" "application/graphql-response+json"}
                            :body (json/write-str {:query q})})]
         (is (= 400 (:status resp)))
         (is (= "UNTRUSTED_DOCUMENT" (get-in (parse-body resp) [:errors 0 :extensions :code])))))
 
     (testing "accepts registered documentId and exposes plan + cost-bound to Ring middleware"
       (let [resp (wrapped {:request-method :post
-                           :headers {"accept" "application/graphql-response+json"}
+                           :headers {"content-type" "application/json"
+                                     "accept" "application/graphql-response+json"}
                            :body (json/write-str {:documentId "hi"})})]
         (is (= 200 (:status resp)))
         (is (= {:data {:hello "Hello, world"}} (parse-body resp)))
         (is (some? (:plan @seen-in-mw)))
         (is (= (:plan @seen-in-mw) @seen-in-hook))
         (is (pos-int? (:cost @seen-in-mw)))))))
+
+
+(deftest content-type-and-body-limit-test
+  (let [handler (http/ring-handler {:schema test-schema :max-body-bytes 64})
+        q (json/write-str {:query "{ hello }"})]
+    (testing "rejects POST bodies without a GraphQL Content-Type with HTTP 415"
+      (doseq [ct [nil "text/plain" "application/x-www-form-urlencoded" "multipart/form-data"
+                  "application/graphql-response+json"]]
+        (let [resp (handler {:request-method :post
+                             :headers (cond-> {"accept" "application/json"}
+                                        ct (assoc "content-type" ct))
+                             :body q})]
+          (is (= 415 (:status resp)) (str ct))
+          (is (= "UNSUPPORTED_MEDIA_TYPE" (get-in (parse-body resp) [:errors 0 :extensions :code]))))))
+
+    (testing "accepts Content-Type parameters"
+      (let [resp (handler {:request-method :post
+                           :headers {"content-type" "application/json; charset=utf-8"}
+                           :body q})]
+        (is (= 200 (:status resp)))))
+
+    (testing "rejects bodies over :max-body-bytes with HTTP 413 for strings and streams"
+      (let [big (json/write-str {:query (str "{ hello }" (apply str (repeat 100 " ")))})]
+        (doseq [body [big
+                      (java.io.ByteArrayInputStream. (.getBytes ^String big "UTF-8"))
+                      (java.io.StringReader. big)]]
+          (let [resp (handler {:request-method :post
+                               :headers {"content-type" "application/json"}
+                               :body body})]
+            (is (= 413 (:status resp)))
+            (is (= "PAYLOAD_TOO_LARGE" (get-in (parse-body resp) [:errors 0 :extensions :code])))))))
+
+    (testing "reads stream bodies within the limit"
+      (let [resp (handler {:request-method :post
+                           :headers {"content-type" "application/json"}
+                           :body (java.io.ByteArrayInputStream. (.getBytes ^String q "UTF-8"))})]
+        (is (= {:data {:hello "Hello, world"}} (parse-body resp)))))))
+
+
+(deftest internal-errors-and-hooks-test
+  (testing "an exception in :context-fn returns HTTP 500 and is reported to :on-error"
+    (let [seen (atom nil)
+          handler (http/ring-handler {:schema test-schema
+                                      :context-fn (fn [_] (throw (RuntimeException. "db down")))
+                                      :on-error #(reset! seen %)})
+          resp (handler {:request-method :post
+                         :headers {"content-type" "application/json"}
+                         :body (json/write-str {:query "{ hello }"})})]
+      (is (= 500 (:status resp)))
+      (is (= [{:message "Internal server error" :extensions {:code "INTERNAL_SERVER_ERROR"}}]
+             (:errors (parse-body resp))))
+      (is (= "db down" (.getMessage ^Throwable (:throwable @seen))))))
+
+  (testing "validation errors carry GRAPHQL_VALIDATION_FAILED"
+    (let [handler (http/ring-handler {:schema test-schema})
+          resp (handler {:request-method :post
+                         :headers {"content-type" "application/json"}
+                         :body (json/write-str {:query "{ nonexistent }"})})]
+      (is (= "GRAPHQL_VALIDATION_FAILED" (get-in (parse-body resp) [:errors 0 :extensions :code])))))
+
+  (testing "variable coercion errors carry BAD_USER_INPUT"
+    (let [handler (http/ring-handler {:schema test-schema})
+          resp (handler {:request-method :post
+                         :headers {"content-type" "application/json"}
+                         :body (json/write-str {:query "query($w: String) { hello(who: $w) }"
+                                                :variables {:w 42}})})]
+      (is (= "BAD_USER_INPUT" (get-in (parse-body resp) [:errors 0 :extensions :code])))))
+
+  (testing ":adapter-ctx-fn supplies per-request adapter context"
+    (let [seen (atom nil)
+          s (schema/compile-schema
+              {:auth-mode :permissive
+               :adapters {:mem (reify grafir.adapter/DataSourceAdapter
+                                 (compile-type [_ _ _ _] nil)
+
+                                 (compile-field [_ _ _ _ _] nil)
+
+                                 (validate-plan-field [_ _ _ _] :ok)
+
+                                 (plan-step
+                                   [_ ctx]
+                                   {:step/id (:step/id ctx)
+                                    :step/level (:step/level ctx)
+                                    :step/depends-on (:step/depends-on ctx)
+                                    :step/kind :mem/get})
+
+                                 (execute-step
+                                   [_ exec-ctx _ _]
+                                   (reset! seen exec-ctx)
+                                   "ok"))}
+               :types {:Query {:fields {:v {:type :String :adapter :mem}}}}})
+          handler (http/ring-handler {:schema s
+                                      :adapter-ctx {:static 1}
+                                      :context-fn (fn [_] {:user-id "u1"})
+                                      :adapter-ctx-fn (fn [req ctx]
+                                                        {:tenant (get-in req [:headers "x-tenant"])
+                                                         :uid (:user-id ctx)})})
+          resp (handler {:request-method :post
+                         :headers {"content-type" "application/json" "x-tenant" "t1"}
+                         :body (json/write-str {:query "{ v }"})})]
+      (is (= {:data {:v "ok"}} (parse-body resp)))
+      (is (= {:static 1 :tenant "t1" :uid "u1"} (select-keys @seen [:static :tenant :uid]))))))

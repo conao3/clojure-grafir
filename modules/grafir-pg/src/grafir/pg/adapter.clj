@@ -156,8 +156,127 @@
     (merge col-types from-cols)))
 
 
+(defn- pg-field-kind
+  "Plans a :pg field: :root for a root field over a table, :child for a nested
+   relation (:pg/fk, :pg/join, or :pg/table) or an object type over a table,
+   and nil for a plain column."
+  [{:keys [level field-def target-type-def]}]
+  (let [fmeta (:adapter-meta field-def)
+        tmeta (:adapter-meta target-type-def)
+        table (or (:pg/table fmeta) (:pg/table tmeta))
+        has-relation? (or (some? (:pg/fk fmeta))
+                          (some? (:pg/join fmeta))
+                          (some? (:pg/table fmeta)))]
+    (cond
+      (and (zero? (long level)) (some? table))
+      :root
+
+      (and (pos? (long level))
+           (or has-relation?
+               (and (= :object (:kind target-type-def)) (some? table))))
+      :child
+
+      :else nil)))
+
+
+(defn- pg-parent-key
+  [{:keys [field-def parent-type-def]}]
+  (or (get-in field-def [:adapter-meta :pg/parent-key])
+      (get-in parent-type-def [:adapter-meta :pg/pk])
+      :id))
+
+
+(defn- collect-col-types
+  [target-type-def]
+  (let [pk (or (get-in target-type-def [:adapter-meta :pg/pk]) :id)
+        pk-type (get-in target-type-def [:adapter-meta :pg/pk-type])
+        from-fields (reduce-kv
+                      (fn [acc fk fdef]
+                        (if-let [pt (get-in fdef [:adapter-meta :pg/type])]
+                          (let [col (or (get-in fdef [:adapter-meta :pg/column]) fk)]
+                            (assoc acc fk pt col pt))
+                          acc))
+                      {}
+                      (:fields target-type-def))]
+    (cond-> from-fields
+      (some? pk-type) (assoc pk pk-type))))
+
+
+(defn- build-columns
+  "Builds the :columns vector for a step from the selected child shape fields."
+  [target-type-def selection]
+  (let [type-fields (:fields target-type-def)
+        pk (or (get-in target-type-def [:adapter-meta :pg/pk]) :id)
+        seen (volatile! #{})
+        cols (volatile! [])
+        add-col! (fn [fkw]
+                   (when-not (contains? @seen fkw)
+                     (when-let [fdef (get type-fields fkw)]
+                       ;; Only scalar/enum or direct column fields (not child relation steps)
+                       (when-not (or (get-in fdef [:adapter-meta :pg/fk])
+                                     (get-in fdef [:adapter-meta :pg/join])
+                                     (:resolve fdef)
+                                     (:batch-resolve fdef))
+                         (vswap! seen conj fkw)
+                         (let [fmeta (:adapter-meta fdef)
+                               col-spec (cond-> {:field fkw
+                                                 :column (or (:pg/column fmeta) fkw)}
+                                          (:pg/type fmeta) (assoc :pg-type (:pg/type fmeta))
+                                          (some? (:auth fdef)) (assoc :auth (:auth fdef)
+                                                                      :on-deny (:on-deny fdef)))]
+                           (vswap! cols conj col-spec))))))]
+    (doseq [sf selection]
+      (when-not (:meta-field? sf)
+        (add-col! (:field-name sf))))
+    ;; Ensure at least one column (the pk) is always selected
+    (when (empty? @cols)
+      (if (contains? type-fields pk)
+        (add-col! pk)
+        (vswap! cols conj {:field pk :column pk})))
+    @cols))
+
+
+(defn- derive-step-ctx
+  "Derives the flat :pg step keys from grafir's adapter-agnostic step-ctx
+   (:field-def, :target-type-def, :parent-type-def, :selection)."
+  [step-ctx]
+  (if-not (contains? step-ctx :field-def)
+    step-ctx
+    (let [{:keys [field-def target-type-def parent-type-def selection kind parent-key-field]} step-ctx
+          fmeta (:adapter-meta field-def)
+          tmeta (:adapter-meta target-type-def)
+          child? (= :child kind)
+          derived (cond-> {:table (or (:pg/table fmeta) (:pg/table tmeta))
+                           :pk (or (:pg/pk tmeta) :id)
+                           :pk-type (:pg/pk-type tmeta)
+                           :columns (build-columns target-type-def selection)
+                           :col-types (collect-col-types target-type-def)
+                           :row-authz (or (:pg/row-authz fmeta) (:pg/row-authz tmeta))
+                           :filters-spec (:pg/filters fmeta)
+                           :sorts-spec (:pg/sorts fmeta)}
+                    child?
+                    (assoc :fk (:pg/fk fmeta)
+                           :join (:pg/join fmeta)
+                           :parent-key-type (or (:pg/parent-key-type fmeta)
+                                                (get-in parent-type-def [:adapter-meta :pg/pk-type])
+                                                (get-in parent-type-def [:fields parent-key-field :adapter-meta :pg/type]))))]
+      (merge derived step-ctx))))
+
+
 (defrecord PgAdapter
   [opts]
+
+  adapter/PlanningAdapter
+
+  (plan-field-kind
+    [_ field-info]
+    (pg-field-kind field-info))
+
+
+  (plan-parent-key
+    [_ field-info]
+    (pg-parent-key field-info))
+
 
   adapter/DataSourceAdapter
 
@@ -294,6 +413,7 @@
                                     (:pg/default-sort field-ir)
                                     (get-in field-ir [:adapter-meta :pg/default-sort])
                                     (:pg/pk field-ir)
+                                    (get-in field-ir [:target-type :adapter-meta :pg/pk])
                                     :id)
                 active-sort-col (resolve-sort-column sorts-spec active-sort-key)]
             (when (or (contains? masked active-sort-key)
@@ -306,7 +426,8 @@
 
   (plan-step
     [_ step-ctx]
-    (let [child? (or (= :child (:kind step-ctx))
+    (let [step-ctx (derive-step-ctx step-ctx)
+          child? (or (= :child (:kind step-ctx))
                      (some? (:fk step-ctx))
                      (some? (:join step-ctx)))
           args (or (:args step-ctx) {})
@@ -345,7 +466,9 @@
                :pg/field-types field-types
                :pg/cardinality (or (:cardinality step-ctx) :many)}
         child? (assoc :pg/parent-key-field (or (:parent-key-field step-ctx) :id)
-                      :pg/parent-key-type (:parent-key-type step-ctx)))))
+                      :pg/parent-key-type (:parent-key-type step-ctx)
+                      :step/batch? true
+                      :step/batch-parent-key (or (:parent-key-field step-ctx) :id)))))
 
 
   (execute-step

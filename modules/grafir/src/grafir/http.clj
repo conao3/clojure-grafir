@@ -1,8 +1,9 @@
 (ns grafir.http
   "Ring-compatible GraphQL-over-HTTP handler and pre-execution planning middleware.
 
-   Supports POST (application/json and application/graphql) and GET (rejecting
-   Mutations with HTTP 405), content negotiation for
+   Supports POST (application/json and application/graphql, rejecting any other
+   Content-Type with HTTP 415 and bodies over :max-body-bytes with HTTP 413) and
+   GET (rejecting Mutations with HTTP 405), content negotiation for
    application/graphql-response+json and application/json, Trusted Documents,
    static cost limits, and exposing the computed Plan IR + cost bound to Ring
    middleware before execution."
@@ -13,6 +14,7 @@
     [grafir.plan :as plan])
   (:import
     (java.io
+      ByteArrayOutputStream
       InputStream
       Reader)
     (java.net
@@ -72,9 +74,9 @@
               (if (str/blank? pair)
                 acc
                 (let [[k v] (str/split pair #"=" 2)
-                      dk (URLDecoder/decode k (.name StandardCharsets/UTF_8))
+                      dk (URLDecoder/decode ^String k StandardCharsets/UTF_8)
                       dv (if (some? v)
-                           (URLDecoder/decode v (.name StandardCharsets/UTF_8))
+                           (URLDecoder/decode ^String v StandardCharsets/UTF_8)
                            "")]
                   (assoc acc dk dv))))
             {}
@@ -87,14 +89,77 @@
          (into {} (map (fn [[k v]] [(name k) v])) (:query-params request))))
 
 
+(def default-max-body-bytes
+  "Default maximum request body size in bytes (1 MiB)."
+  1048576)
+
+
+(defn- payload-too-large
+  [max-bytes]
+  (ex-info (str "Request body exceeds the maximum of " max-bytes " bytes")
+           {:grafir/error-kind :payload-too-large
+            :grafir/http-status 413
+            :grafir/public? true
+            :extensions {:code "PAYLOAD_TOO_LARGE"}}))
+
+
+(defn- check-string-size!
+  [^String s max-bytes]
+  (when (> (alength (.getBytes s StandardCharsets/UTF_8)) (long max-bytes))
+    (throw (payload-too-large max-bytes)))
+  s)
+
+
+(defn- read-input-stream-limited
+  [^InputStream in max-bytes]
+  (let [limit (long max-bytes)
+        out (ByteArrayOutputStream.)
+        buf (byte-array 8192)]
+    (loop [total 0]
+      (let [n (.read in buf)]
+        (if (neg? n)
+          (String. (.toByteArray out) StandardCharsets/UTF_8)
+          (let [total (+ total n)]
+            (when (> total limit)
+              (throw (payload-too-large max-bytes)))
+            (.write out buf 0 n)
+            (recur total)))))))
+
+
+(defn- read-reader-limited
+  [^Reader in max-bytes]
+  (let [limit (long max-bytes)
+        sb (StringBuilder.)
+        buf (char-array 8192)]
+    (loop []
+      (let [n (.read in buf)]
+        (if (neg? n)
+          (check-string-size! (.toString sb) max-bytes)
+          (do
+            (.append sb buf 0 n)
+            ;; Each char encodes to at least one UTF-8 byte.
+            (when (> (.length sb) limit)
+              (throw (payload-too-large max-bytes)))
+            (recur)))))))
+
+
 (defn- read-body-string
-  [body]
+  [body max-bytes]
   (cond
     (nil? body) ""
-    (string? body) body
-    (instance? InputStream body) (slurp body :encoding "UTF-8")
-    (instance? Reader body) (slurp body)
-    :else (str body)))
+    (string? body) (check-string-size! body max-bytes)
+    (instance? InputStream body) (read-input-stream-limited body max-bytes)
+    (instance? Reader body) (read-reader-limited body max-bytes)
+    :else (check-string-size! (str body) max-bytes)))
+
+
+(defn- media-type
+  "Returns the lower-cased media type of a Content-Type header without parameters."
+  [content-type]
+  (when (string? content-type)
+    (let [mt (str/trim (first (str/split content-type #";" 2)))]
+      (when-not (str/blank? mt)
+        (str/lower-case mt)))))
 
 
 (defn- parse-json-strict
@@ -111,7 +176,7 @@
 (defn- parse-graphql-request
   "Extracts {:query :variables :operation-name :document-id} from a Ring request.
    Throws ex-info with :grafir/http-status on malformed HTTP input."
-  [request]
+  [request max-body-bytes]
   (let [method (:request-method request)
         qparams (request-query-params request)]
     (case method
@@ -131,14 +196,20 @@
          :document-id (get qparams "documentId")})
 
       :post
-      (let [ct (some-> (get-header request "content-type") str/lower-case)
+      (let [ct (media-type (get-header request "content-type"))
             body (:body request)]
+        (when-not (contains? #{"application/json" "application/graphql"} ct)
+          (throw (ex-info "POST requests require Content-Type application/json or application/graphql"
+                          {:grafir/error-kind :unsupported-media-type
+                           :grafir/http-status 415
+                           :grafir/public? true
+                           :extensions {:code "UNSUPPORTED_MEDIA_TYPE"}})))
         (cond
-          (and ct (str/starts-with? ct "application/graphql"))
+          (= ct "application/graphql")
           (let [raw-vars (get qparams "variables")
                 vars (when-not (str/blank? raw-vars)
                        (parse-json-strict raw-vars "variables query parameter"))]
-            {:query (read-body-string body)
+            {:query (read-body-string body max-body-bytes)
              :variables vars
              :operation-name (get qparams "operationName")
              :document-id (get qparams "documentId")})
@@ -152,7 +223,7 @@
                               (get-in m ["extensions" "persistedQuery" "sha256Hash"]))})
 
           :else
-          (let [body-str (read-body-string body)]
+          (let [body-str (read-body-string body max-body-bytes)]
             (when (str/blank? body-str)
               (throw (ex-info "Empty GraphQL request body"
                               {:grafir/error-kind :malformed-json
@@ -209,36 +280,36 @@
 
 
 (defn- error-response-from-throwable
-  [media-type ^Throwable t]
-  (let [data (when (instance? clojure.lang.ExceptionInfo t) (ex-data t))
-        ekind (:grafir/error-kind data)
+  "Builds the HTTP error response for a request-level exception. Unexpected
+   exceptions are masked, reported to on-error, and answered with HTTP 500."
+  [media-type on-error ^Throwable t]
+  (let [data (ex-data t)
         explicit-status (:grafir/http-status data)
-        errors (cond
-                 (= :validation ekind)
-                 (vec (:errors data))
-
-                 (or (contains? #{:syntax :limit :coercion :cost-limit :operation-selection
-                                  :untrusted-document :malformed-json :method-not-allowed}
-                                ekind)
-                     (contains? #{:masked-column-in-filter :masked-column-in-sort :masked-column-in-cursor}
-                                (:grafir/error data))
-                     (true? (:grafir/public? data)))
-                 [(cond-> {:message (or (.getMessage t) "Request error")}
-                    (seq (:locations data)) (assoc :locations (:locations data))
-                    (some? (:extensions data)) (assoc :extensions (:extensions data)))]
-
-                 :else
-                 [{:message "Internal server error"}])
+        [errors public?] (exec/format-request-errors t)
         status (cond
                  (some? explicit-status) explicit-status
+                 (not public?) 500
                  (= :json media-type) 200
                  :else 400)]
+    (when-not public?
+      (exec/report-error! on-error t {:phase :http}))
     (json-response status media-type {:errors errors})))
 
 
+(defn- result-status
+  "HTTP status for an execution result: 200 when data is present, otherwise
+   500 for internal errors and the GraphQL-over-HTTP request error status."
+  [media-type result]
+  (cond
+    (contains? result :data) 200
+    (some #(= "INTERNAL_SERVER_ERROR" (get-in % [:extensions :code])) (:errors result)) 500
+    (= :json media-type) 200
+    :else 400))
+
+
 (defn- compute-request-plan
-  [schema {:keys [trusted-store trusted-only? max-cost limits timeout-ms context-fn on-plan]} request]
-  (let [gql-req (parse-graphql-request request)
+  [schema {:keys [trusted-store trusted-only? max-cost limits timeout-ms context-fn on-plan max-body-bytes]} request]
+  (let [gql-req (parse-graphql-request request (or max-body-bytes default-max-body-bytes))
         doc-input (resolve-document-input {:trusted-store trusted-store
                                            :trusted-only? trusted-only?}
                                           gql-req)
@@ -287,8 +358,8 @@
          (try
            (let [enriched (compute-request-plan schema opts request)]
              (handler enriched))
-           (catch Throwable t
-             (error-response-from-throwable media-type t))))))))
+           (catch Exception t
+             (error-response-from-throwable media-type (:on-error opts) t))))))))
 
 
 (defn ring-handler
@@ -302,9 +373,19 @@
    - :limits        optional DoS limits map
    - :timeout-ms    optional per-request timeout in milliseconds
    - :context-fn    optional (fn [request] ctx-map)
+   - :adapter-ctx   optional static context merged for data-source adapters
+   - :adapter-ctx-fn optional (fn [request ctx] adapter-ctx-map), merged over :adapter-ctx
+   - :max-body-bytes maximum request body size (default 1 MiB, HTTP 413 beyond it)
    - :on-event      optional telemetry callback (fn [event-map] ...)
-   - :on-plan       optional pre-execution hook (fn [request plan] ...)"
-  [{:keys [schema timeout-ms on-event adapter-ctx] :as opts}]
+   - :on-error      optional callback (fn [{:keys [throwable path step phase]}] ...)
+                    for unexpected exceptions that are masked
+   - :wrap-mutation optional (fn [ctx field-info thunk] ...) wrapping each root
+                    mutation field (see grafir.exec/execute)
+   - :on-plan       optional pre-execution hook (fn [request plan] ...)
+
+   POST requests must use Content-Type application/json or application/graphql
+   (HTTP 415 otherwise), which keeps simple cross-site form posts out."
+  [{:keys [schema timeout-ms on-event on-error adapter-ctx adapter-ctx-fn wrap-mutation] :as opts}]
   (fn [request]
     (let [media-type (negotiate-media-type request)]
       (try
@@ -316,11 +397,16 @@
                       (when (fn? (:context-fn opts))
                         ((:context-fn opts) enriched))
                       {})
+              adapter-ctx (merge adapter-ctx
+                                 (when (fn? adapter-ctx-fn)
+                                   (adapter-ctx-fn enriched ctx)))
               exec-result (exec/execute schema compiled-plan
                                         {:ctx ctx
                                          :timeout-ms timeout-ms
                                          :on-event on-event
+                                         :on-error on-error
+                                         :wrap-mutation wrap-mutation
                                          :adapter-ctx adapter-ctx})]
-          (json-response 200 media-type exec-result))
-        (catch Throwable t
-          (error-response-from-throwable media-type t))))))
+          (json-response (result-status media-type exec-result) media-type exec-result))
+        (catch Exception t
+          (error-response-from-throwable media-type on-error t))))))

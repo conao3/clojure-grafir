@@ -61,7 +61,7 @@ Returns an immutable Plan IR EDN map without opening a database connection:
 ```clojure
 {:plan/version    1
  :plan/operation  {:type :query :name "ListUsers"}
- :plan/cost-bound 42
+ :plan/cost-bound 62
  :plan/depth      2
  :plan/auth       {:status :allowed
                    :predicates [{:path ["users" "email"]

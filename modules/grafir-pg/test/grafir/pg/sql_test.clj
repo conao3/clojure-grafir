@@ -135,9 +135,9 @@
         (is (str/includes? q "CASE WHEN \"_t\".\"id\" = ? THEN \"_t\".\"email\" ELSE NULL END AS \"email\""))
         (is (= [u1 10] params))))
 
-    (testing ":fn predicate cannot be compiled to SQL and fails closed"
+    (testing ":record-fn predicate cannot be compiled to SQL and fails closed"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"cannot be compiled to SQL"
-            (sql/compile-auth-pred [:fn (fn [_ctx _rec] true)] {} {:table-alias :_t}))))))
+            (sql/compile-auth-pred [:record-fn (fn [_ctx _rec] true)] {} {:table-alias :_t}))))))
 
 
 (deftest cursor-pagination-test

@@ -248,9 +248,12 @@
 (defn- format-input-value
   [schema [arg-name arg-def] indent]
   (let [dirs (with-deprecated-directive arg-def)
-        has-def? (or (contains? arg-def :default)
-                     (and (contains? arg-def :default-value)
-                          (some? (:default-value arg-def))))
+        has-def? (if (contains? arg-def :has-default?)
+                   (and (true? (:has-default? arg-def))
+                        (contains? arg-def :default))
+                   (or (contains? arg-def :default)
+                       (and (contains? arg-def :default-value)
+                            (some? (:default-value arg-def)))))
         def-val (if (contains? arg-def :default)
                   (:default arg-def)
                   (:default-value arg-def))]
@@ -299,10 +302,11 @@
 
 (defn- format-scalar
   [type-name type-def]
-  (let [dirs (cond-> (vec (:directives type-def))
-               (and (:specified-by type-def)
+  (let [url (or (:specified-by-url type-def) (:specified-by type-def))
+        dirs (cond-> (vec (:directives type-def))
+               (and (string? url)
                     (not (has-directive? (:directives type-def) "specifiedBy")))
-               (conj {:name "specifiedBy" :args {:url (:specified-by type-def)}}))]
+               (conj {:name "specifiedBy" :args {:url url}}))]
     (str (format-description (:description type-def) "")
          "scalar " type-name
          (format-directives dirs))))

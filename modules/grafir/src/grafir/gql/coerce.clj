@@ -20,7 +20,9 @@
    (coercion-error message path loc nil))
   ([message path loc cause]
    (let [data (cond-> {:grafir/error-kind :coercion
-                       :path (vec path)}
+                       :path (vec path)
+                       :extensions (cond-> {:code "BAD_USER_INPUT"}
+                                     (seq path) (assoc :argumentPath (vec path)))}
                 loc (assoc :locations [loc]))]
      (if cause
        (ex-info message data cause)

@@ -7,7 +7,8 @@
     [grafir.gql.sdl-printer :as sdl-printer]
     [grafir.http :as http]
     [grafir.plan :as plan]
-    [grafir.schema.core :as schema-core]))
+    [grafir.schema.core :as schema-core]
+    [grafir.schema.sdl :as schema-sdl]))
 
 
 (defn compile-schema
@@ -22,8 +23,7 @@
   ([sdl-source]
    (compile-sdl sdl-source {}))
   ([sdl-source bindings]
-   (let [f (requiring-resolve 'grafir.schema.sdl/compile-sdl)]
-     (f sdl-source bindings))))
+   (schema-sdl/compile-sdl sdl-source bindings)))
 
 
 (defn print-sdl

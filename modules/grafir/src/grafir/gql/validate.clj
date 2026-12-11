@@ -43,8 +43,7 @@
    :type :__Type
    :args {:name {:name :name
                  :type [:non-null :String]
-                 :has-default? false
-                 :default nil}}})
+                 :has-default? false}}})
 
 
 (defn- check-deadline!
@@ -155,7 +154,9 @@
     :else
     (let [tdef (lookup-type vctx parent-type-kw)]
       (when (contains? #{:object :interface} (:kind tdef))
-        (get-in tdef [:fields (keyword field-name)])))))
+        (let [fdef (get-in tdef [:fields (keyword field-name)])]
+          (when (and fdef (schema/field-exposed? fdef))
+            fdef))))))
 
 
 (defn- op-root-type

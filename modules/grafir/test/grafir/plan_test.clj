@@ -47,14 +47,46 @@
       (is (= 3 (:plan/depth p1)))
       (is (= :allowed (get-in p1 [:plan/auth :status])))
       (is (= 2 (count (:plan/steps p1))))
-      ;; Cost bound: root(1) + users(1 + 4 * (id(1) + name(1) + posts(1 + 5 * (id(1) + title(1)))))
-      ;; = 1 + (1 + 4 * (1 + 1 + (1 + 10))) = 1 + 1 + 4 * 13 = 54
-      (is (= 54 (:plan/cost-bound p1))))))
+      ;; Cost bound counts one item node per list element:
+      ;; posts = 1 + 5 * (item(1) + id(1) + title(1)) = 16
+      ;; users = 1 + 4 * (item(1) + id(1) + name(1) + posts(16)) = 77
+      ;; root(1) + users = 78
+      (is (= 78 (:plan/cost-bound p1))))))
+
+
+(deftest cost-bound-upper-bounds-shaped-nodes-test
+  (testing "scalar list items are counted so the bound covers every shaped node"
+    (let [s (schema/compile-schema
+              {:auth-mode :permissive
+               :types {:Query {:fields {:tags {:type [:list :String]
+                                               :max 3
+                                               :resolve (fn [_ _ _] ["a" "b" "c"])}
+                                        :grid {:type [:list [:list :Int]]
+                                               :max 2
+                                               :resolve (fn [_ _ _] [[1 2] [3 4]])}}}}})]
+      ;; Shaped nodes: root(1) + tags(1) + 3 items = 5
+      (is (= 5 (:plan/cost-bound (plan/explain s "{ tags }"))))
+      ;; Shaped nodes: root(1) + grid(1) + 2 rows + 4 cells = 8
+      (is (= 8 (:plan/cost-bound (plan/explain s "{ grid }")))))))
 
 
 (deftest static-auth-denial-emits-zero-steps-test
-  (testing "statically denied root query emits zero steps"
+  (testing "statically denied nullable root query field emits no step but keeps allowed siblings"
     (let [p (plan/explain test-schema "{ secret }" {:ctx {:roles #{:user}}})]
+      (is (= :partial (get-in p [:plan/auth :status])))
+      (is (= [] (:plan/steps p))))
+    (let [p (plan/explain test-schema "{ secret users { id } }" {:ctx {:roles #{:user}}})]
+      (is (= :partial (get-in p [:plan/auth :status])))
+      (is (= [:users] (mapv :step/field (:plan/steps p))))))
+
+  (testing "statically denied Non-Null root query field denies the whole operation"
+    (let [s (schema/compile-schema
+              {:policies {:is-admin [:role :admin]}
+               :types {:Query {:fields {:ok {:type :String :resolve (fn [_ _ _] "ok")}
+                                        :must {:type [:non-null :String]
+                                               :auth :is-admin
+                                               :resolve (fn [_ _ _] "x")}}}}})
+          p (plan/explain s "{ ok must }" {:ctx {}})]
       (is (= :denied (get-in p [:plan/auth :status])))
       (is (= [] (:plan/steps p)))))
 

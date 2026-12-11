@@ -1,0 +1,414 @@
+(ns grafir.exec-hardening-test
+  (:require
+    [clojure.test :refer [deftest is testing]]
+    [grafir.adapter :as adapter]
+    [grafir.exec :as exec]
+    [grafir.plan :as plan]
+    [grafir.schema.core :as schema]))
+
+
+(defn- error-at
+  [res path]
+  (first (filter #(= path (:path %)) (:errors res))))
+
+
+;; ---------------------------------------------------------------------------
+;; Root static denial and authorization error codes
+;; ---------------------------------------------------------------------------
+
+(def ^:private auth-schema
+  (schema/compile-schema
+    {:policies {:is-admin [:role :admin]}
+     :types {:User {:kind :object
+                    :fields {:id {:type [:non-null :ID]}
+                             :note {:type :String
+                                    :auth [:self :id]}}}
+             :Query {:fields {:secret {:type :String
+                                       :auth :is-admin
+                                       :resolve (fn [_ _ _] "top-secret")}
+                              :coded {:type :String
+                                      :auth :is-admin
+                                      :deny-code "ADMIN_ONLY"
+                                      :resolve (fn [_ _ _] "x")}
+                              :ok {:type [:non-null :String]
+                                   :resolve (fn [_ _ _] "ok")}
+                              :must {:type [:non-null :String]
+                                     :auth :is-admin
+                                     :resolve (fn [_ _ _] "must")}
+                              :users {:type [:list :User]
+                                      :resolve (fn [_ _ _]
+                                                 [{:id "u1" :note "mine"}
+                                                  {:id "u2" :note "theirs"}])}}}}}))
+
+
+(deftest root-static-deny-preserves-siblings-test
+  (testing "a denied nullable root field does not corrupt Non-Null siblings"
+    (let [res (exec/execute auth-schema "{ secret ok }" {:ctx {}})]
+      (is (= {:secret nil :ok "ok"} (:data res)))
+      (is (= 1 (count (:errors res))))
+      (is (= {:code "UNAUTHENTICATED"} (:extensions (error-at res ["secret"]))))))
+
+  (testing "authenticated principals get FORBIDDEN, and :deny-code overrides it"
+    (let [res (exec/execute auth-schema "{ secret coded ok }" {:ctx {:user-id "u1"}})]
+      (is (= {:secret nil :coded nil :ok "ok"} (:data res)))
+      (is (= {:code "FORBIDDEN"} (:extensions (error-at res ["secret"]))))
+      (is (= {:code "ADMIN_ONLY"} (:extensions (error-at res ["coded"]))))))
+
+  (testing "a denied Non-Null root field nulls the data with exactly one error"
+    (let [res (exec/execute auth-schema "{ ok must }" {:ctx {:user-id "u1"}})]
+      (is (nil? (:data res)))
+      (is (= [{:message "Not authorized" :path ["must"] :extensions {:code "FORBIDDEN"}}]
+             (:errors res)))))
+
+  (testing "runtime shaper denials carry extensions.code"
+    (let [res (exec/execute auth-schema "{ users { id note } }" {:ctx {:user-id "u1"}})]
+      (is (= [{:id "u1" :note "mine"} {:id "u2" :note nil}] (get-in res [:data :users])))
+      (is (= {:code "FORBIDDEN"} (:extensions (error-at res ["users" 1 "note"])))))))
+
+
+(deftest mutation-static-deny-runs-no-side-effects-test
+  (let [calls (atom [])
+        s (schema/compile-schema
+            {:policies {:is-admin [:role :admin]}
+             :types {:Query {:fields {:ok {:type :String :resolve (fn [_ _ _] "ok")}}}
+                     :Mutation {:fields {:touch {:type :Boolean
+                                                 :auth :allow
+                                                 :resolve (fn [_ _ _] (swap! calls conj :touch) true)}
+                                         :nuke {:type :Boolean
+                                                :auth :is-admin
+                                                :resolve (fn [_ _ _] (swap! calls conj :nuke) true)}}}}})]
+    (testing "one denied root mutation field executes zero mutations"
+      (let [res (exec/execute s "mutation { touch nuke }" {:ctx {}})]
+        (is (= [] @calls))
+        (is (nil? (:data res)))
+        (is (= [{:message "Not authorized" :path ["nuke"] :extensions {:code "UNAUTHENTICATED"}}]
+               (:errors res)))))
+    (testing "allowed mutations run serially"
+      (let [res (exec/execute s "mutation { touch nuke }" {:ctx {:roles #{:admin}}})]
+        (is (= {:touch true :nuke true} (:data res)))
+        (is (= [:touch :nuke] @calls))))))
+
+
+(deftest renamed-mutation-type-test
+  (testing "fail-closed and planning use the configured :mutation-type"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"requires explicit :auth"
+          (schema/compile-schema
+            {:mutation-type :Commands
+             :types {:Query {:fields {:ok {:type :String}}}
+                     :Commands {:fields {:run {:type :Boolean
+                                               :resolve (fn [_ _ _] true)}}}}})))))
+
+
+(deftest strict-auth-mode-test
+  (testing ":strict requires explicit :auth on every root Query field"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Strict authorization: field Query.ok"
+          (schema/compile-schema
+            {:auth-mode :strict
+             :types {:Query {:fields {:ok {:type :String}}}}})))
+    (is (some? (schema/compile-schema
+                 {:auth-mode :strict
+                  :types {:Query {:fields {:ok {:type :String :auth :allow}}}}})))))
+
+
+;; ---------------------------------------------------------------------------
+;; Argument-based authorization
+;; ---------------------------------------------------------------------------
+
+(deftest arg-based-auth-test
+  (let [calls (atom 0)
+        s (schema/compile-schema
+            {:types {:Query {:fields {:ok {:type :String :resolve (fn [_ _ _] "ok")}}}
+                     :Mutation {:fields {:archiveOrg {:type :Boolean
+                                                      :args {:orgId {:type [:non-null :ID]}}
+                                                      :auth [:in :arg/orgId :ctx/active-org-ids]
+                                                      :resolve (fn [_ _ _] (swap! calls inc) true)}}}}})
+        q "mutation($o: ID!) { archiveOrg(orgId: $o) }"
+        ctx {:user-id "u1" :active-org-ids #{"o1"}}]
+    (testing "explain evaluates arg-based rules statically"
+      (is (= :allowed (get-in (plan/explain s q {:variables {"o" "o1"} :ctx ctx}) [:plan/auth :status])))
+      (is (= :denied (get-in (plan/explain s q {:variables {"o" "o2"} :ctx ctx}) [:plan/auth :status]))))
+    (testing "execute enforces the same decision"
+      (is (= {:data {:archiveOrg true}} (exec/execute s q {:variables {"o" "o1"} :ctx ctx})))
+      (is (nil? (:data (exec/execute s q {:variables {"o" "o2"} :ctx ctx}))))
+      (is (= 1 @calls)))))
+
+
+;; ---------------------------------------------------------------------------
+;; Batch loader integrity and list limits
+;; ---------------------------------------------------------------------------
+
+(defn- batch-schema
+  [batch-fn]
+  (schema/compile-schema
+    {:auth-mode :permissive
+     :types {:User {:kind :object
+                    :fields {:id {:type [:non-null :ID]}
+                             :score {:type :Int :batch-resolve batch-fn}}}
+             :Query {:fields {:users {:type [:list :User]
+                                      :resolve (fn [_ _ _] [{:id "1"} {:id "2"}])}}}}}))
+
+
+(deftest batch-resolve-count-mismatch-test
+  (testing "a sequential result with the wrong count fails closed instead of broadcasting"
+    (let [seen (atom [])
+          s (batch-schema (fn [_ _ _] [42]))
+          res (exec/execute s "{ users { id score } }" {:on-error #(swap! seen conj %)})]
+      (is (= [{:id "1" :score nil} {:id "2" :score nil}] (get-in res [:data :users])))
+      (is (= {:code "INTERNAL_SERVER_ERROR"} (:extensions (error-at res ["users" 0 "score"]))))
+      (is (= 1 (count @seen)) "one failed batch step is reported once")
+      (is (= :execute (:phase (first @seen))))))
+  (testing "nil gives every parent nil, and matching results zip by parent"
+    (is (= [{:id "1" :score nil} {:id "2" :score nil}]
+           (get-in (exec/execute (batch-schema (fn [_ _ _] nil)) "{ users { id score } }") [:data :users])))
+    (is (= [{:id "1" :score 1} {:id "2" :score 2}]
+           (get-in (exec/execute (batch-schema (fn [_ _ ps] (mapv #(parse-long (:id %)) ps)))
+                                 "{ users { id score } }")
+                   [:data :users])))))
+
+
+(deftest list-max-runtime-enforcement-test
+  (let [s (schema/compile-schema
+            {:auth-mode :permissive
+             :types {:Query {:fields {:tags {:type [:list :String]
+                                             :max 3
+                                             :resolve (fn [_ _ _] ["a" "b" "c" "d"])}
+                                      :few {:type [:list :String]
+                                            :max 3
+                                            :resolve (fn [_ _ _] ["a"])}}}}})
+        res (exec/execute s "{ tags few }")]
+    (is (= {:tags nil :few ["a"]} (:data res)))
+    (is (= "LIST_LIMIT_EXCEEDED" (get-in (error-at res ["tags"]) [:extensions :code])))))
+
+
+;; ---------------------------------------------------------------------------
+;; Plan / ctx safety
+;; ---------------------------------------------------------------------------
+
+(deftest plan-ctx-guard-test
+  (let [admin-plan (plan/explain auth-schema "{ secret }" {:ctx {:roles #{:admin}}})]
+    (testing "a plan executes unchanged for the ctx it was planned for"
+      (is (= {:data {:secret "top-secret"}}
+             (exec/execute auth-schema admin-plan {:ctx {:roles #{:admin}}}))))
+    (testing "a different ctx re-plans instead of reusing the admin decision"
+      (let [res (exec/execute auth-schema admin-plan {:ctx {:user-id "u9"}})]
+        (is (= {:secret nil} (:data res)))
+        (is (= "FORBIDDEN" (get-in (error-at res ["secret"]) [:extensions :code])))))
+    (testing "a plan stripped of its metadata is rejected even for the same ctx"
+      (let [res (exec/execute auth-schema (into {} admin-plan) {:ctx {:roles #{:admin}}})]
+        (is (= "PLAN_CTX_MISMATCH" (get-in res [:errors 0 :extensions :code])))))
+    (testing "a plan without a recorded source is rejected for a different ctx"
+      (let [res (exec/execute auth-schema
+                              (vary-meta admin-plan dissoc :grafir/source)
+                              {:ctx {:user-id "u9"}})]
+        (is (= "PLAN_CTX_MISMATCH" (get-in res [:errors 0 :extensions :code])))))))
+
+
+;; ---------------------------------------------------------------------------
+;; :wrap-mutation and observability
+;; ---------------------------------------------------------------------------
+
+(deftest wrap-mutation-test
+  (let [log (atom [])
+        s (schema/compile-schema
+            {:types {:Result {:kind :object
+                              :fields {:ok {:type :Boolean}
+                                       :detail {:type :String
+                                                :resolve (fn [ctx _ _]
+                                                           (if (:fail-detail? ctx)
+                                                             (throw (RuntimeException. "boom"))
+                                                             (str "tx=" (:tx ctx))))}}}
+                     :Query {:fields {:ok {:type :String :resolve (fn [_ _ _] "ok")}}}
+                     :Mutation {:fields {:save {:type :Result
+                                                :auth :allow
+                                                :resolve (fn [ctx _ _]
+                                                           (swap! log conj [:save (:tx ctx)])
+                                                           {:ok true})}}}}})
+        wrap (fn [_ctx field-info thunk]
+               (swap! log conj [:begin (:field field-info)])
+               (try
+                 (let [v (thunk {:tx :t1})]
+                   (swap! log conj [:commit])
+                   v)
+                 (catch Exception e
+                   (swap! log conj [:rollback])
+                   (throw e))))]
+    (testing "commits and passes ctx overrides to the resolver and selection set"
+      (let [res (exec/execute s "mutation { save { ok detail } }" {:wrap-mutation wrap})]
+        (is (= {:data {:save {:ok true :detail "tx=:t1"}}} res))
+        (is (= [[:begin :save] [:save :t1] [:commit]] @log))))
+    (testing "an error in the post-mutation selection set rolls back and nulls the field"
+      (reset! log [])
+      (let [res (exec/execute s "mutation { save { ok detail } }"
+                              {:wrap-mutation wrap :ctx {:fail-detail? true}})]
+        (is (= {:save nil} (:data res)))
+        (is (= ["save" "detail"] (:path (first (:errors res)))))
+        (is (= [[:begin :save] [:save :t1] [:rollback]] @log))))))
+
+
+(deftest wrap-mutation-rolls-back-on-shaped-errors-test
+  (let [log (atom [])
+        s (schema/compile-schema
+            {:types {:Result {:kind :object
+                              :fields {:ok {:type :Boolean}
+                                       :owner {:type :String :auth [:role :admin]}
+                                       :must {:type [:non-null :String]}}}
+                     :Query {:fields {:ok {:type :String :resolve (fn [_ _ _] "ok")}}}
+                     :Mutation {:fields {:save {:type :Result
+                                                :auth :allow
+                                                :resolve (fn [_ _ _] {:ok true :owner "x" :must nil})}}}}})
+        wrap (fn [_ _ thunk]
+               (try
+                 (let [v (thunk)]
+                   (swap! log conj :commit)
+                   v)
+                 (catch Exception e
+                   (swap! log conj :rollback)
+                   (throw e))))]
+    (testing "a statically denied field in the selection set rolls back"
+      (reset! log [])
+      (let [res (exec/execute s "mutation { save { ok owner } }" {:wrap-mutation wrap})]
+        (is (= [:rollback] @log))
+        (is (= {:save nil} (:data res)))))
+    (testing "a Non-Null null in the selection set rolls back"
+      (reset! log [])
+      (exec/execute s "mutation { save { ok must } }" {:wrap-mutation wrap})
+      (is (= [:rollback] @log)))
+    (testing "a clean selection set commits"
+      (reset! log [])
+      (is (= {:data {:save {:ok true}}}
+             (exec/execute s "mutation { save { ok } }" {:wrap-mutation wrap})))
+      (is (= [:commit] @log)))
+    (testing "a wrapper that never calls its thunk yields an error, not a silent null"
+      (let [res (exec/execute s "mutation { save { ok } }" {:wrap-mutation (fn [_ _ _] nil)})]
+        (is (= {:save nil} (:data res)))
+        (is (= "INTERNAL_SERVER_ERROR" (get-in res [:errors 0 :extensions :code])))))))
+
+
+(deftest masked-mutation-static-deny-reports-error-test
+  (let [s (schema/compile-schema
+            {:types {:Query {:fields {:ok {:type :String}}}
+                     :Mutation {:fields {:hush {:type :Boolean
+                                                :auth [:role :admin]
+                                                :on-deny :mask
+                                                :resolve (fn [_ _ _] true)}}}}})
+        res (exec/execute s "mutation { hush }" {:ctx {:user-id "u1"}})]
+    (is (nil? (:data res)))
+    (is (= [{:message "Not authorized" :path ["hush"] :extensions {:code "FORBIDDEN"}}]
+           (:errors res)))))
+
+
+(deftest introspection-respects-derived-list-max-test
+  (testing "introspection lists are bounded by the schema, not :default-list-max"
+    (let [s (schema/compile-schema
+              {:auth-mode :permissive
+               :default-list-max 5
+               :types {:Query {:fields {:a {:type :String}}}}})
+          q "{ __schema { types { name fields { name } enumValues { name } } directives { locations } } }"
+          res (exec/execute s q)]
+      (is (nil? (:errors res)))
+      (is (< 5 (count (get-in res [:data :__schema :types]))))
+      (is (seq (mapcat :locations (get-in res [:data :__schema :directives])))))))
+
+
+(deftest on-event-error-flag-test
+  (let [events (atom [])
+        s (schema/compile-schema
+            {:auth-mode :permissive
+             :types {:Query {:fields {:boom {:type :String
+                                             :resolve (fn [_ _ _] (throw (RuntimeException. "x")))}}}}})]
+    (exec/execute s "{ boom }" {:on-event #(swap! events conj %)})
+    (is (true? (:error? (first (filter #(= :step (:event %)) @events)))))))
+
+
+;; ---------------------------------------------------------------------------
+;; Adapter contract without :pg/* coupling
+;; ---------------------------------------------------------------------------
+
+(def ^:private store
+  {:orgs [{:id "o1" :name "Acme"} {:id "o2" :name "Globex"}]
+   :teams {"o1" [{:id "t1" :name "Core" :org-id "o1"} {:id "t2" :name "Ops" :org-id "o1"}]
+           "o2" [{:id "t3" :name "R&D" :org-id "o2"}]}
+   :members {"t1" [{:id "m1" :name "Ann"}]
+             "t2" []
+             "t3" [{:id "m2" :name "Bo"} {:id "m3" :name "Cy"}]}})
+
+
+(defrecord MemoryAdapter
+  [calls]
+
+  adapter/DataSourceAdapter
+
+  (compile-type [_ _ _ _] nil)
+
+
+  (compile-field
+    [_ _ _ field-def _]
+    (select-keys field-def [:mem/collection]))
+
+
+  (validate-plan-field [_ _ _ _] :ok)
+
+
+  (plan-step
+    [_ step-ctx]
+    {:step/id (:step/id step-ctx)
+     :step/level (:step/level step-ctx)
+     :step/depends-on (:step/depends-on step-ctx)
+     :step/kind (if (= :child (:kind step-ctx)) :mem/batch-get :mem/scan)
+     :mem/collection (get-in step-ctx [:field-def :adapter-meta :mem/collection])
+     :mem/columns (mapv :field-name (:selection step-ctx))})
+
+
+  (execute-step
+    [_ exec-ctx step parent-rows]
+    (swap! calls conj {:kind (:step/kind step)
+                       :parents (count parent-rows)
+                       :timeout-ms (:timeout-ms exec-ctx)})
+    (let [coll (get store (:mem/collection step))]
+      (if (:step/batch? step)
+        (into {} (map (fn [p] [(:id p) (get coll (:id p) [])])) parent-rows)
+        coll))))
+
+
+(deftest custom-adapter-without-pg-coupling-test
+  (let [calls (atom [])
+        s (schema/compile-schema
+            {:auth-mode :permissive
+             :adapters {:mem (->MemoryAdapter calls)}
+             :types {:Member {:kind :object
+                              :fields {:id {:type [:non-null :ID]}
+                                       :name {:type :String}}}
+                     :Team {:kind :object
+                            :adapter :mem
+                            :fields {:id {:type [:non-null :ID]}
+                                     :name {:type :String}
+                                     :members {:type [:list :Member]
+                                               :mem/collection :members}}}
+                     :Org {:kind :object
+                           :adapter :mem
+                           :fields {:id {:type [:non-null :ID]}
+                                    :name {:type :String}
+                                    :teams {:type [:list :Team]
+                                            :mem/collection :teams}}}
+                     :Query {:fields {:orgs {:type [:list :Org]
+                                             :adapter :mem
+                                             :mem/collection :orgs}}}}})
+        q "{ orgs { name teams { name members { name } } } }"
+        p (plan/explain s q)]
+    (testing "plans root and child batch steps through the generic contract"
+      (is (= [:mem/scan :mem/batch-get :mem/batch-get] (mapv :step/kind (:plan/steps p))))
+      (is (= [false true true] (mapv :step/batch? (:plan/steps p))))
+      (is (= [nil :id :id] (mapv :step/batch-parent-key (:plan/steps p))))
+      (is (empty? (filter #(= "pg" (namespace %)) (mapcat keys (:plan/steps p))))))
+    (testing "executes one adapter call per level and shapes the nested result"
+      (let [res (exec/execute s q {:timeout-ms 60000})]
+        (is (= {:data {:orgs [{:name "Acme" :teams [{:name "Core" :members [{:name "Ann"}]}
+                                                    {:name "Ops" :members []}]}
+                              {:name "Globex" :teams [{:name "R&D" :members [{:name "Bo"} {:name "Cy"}]}]}]}}
+               res))
+        (is (= [{:kind :mem/scan :parents 1}
+                {:kind :mem/batch-get :parents 2}
+                {:kind :mem/batch-get :parents 3}]
+               (mapv #(dissoc % :timeout-ms) @calls)))
+        (testing "adapters receive the remaining request budget"
+          (is (every? #(<= 0 (:timeout-ms %) 60000) @calls)))))))

@@ -283,7 +283,8 @@
                       :resolvers {:RootQuery {:me (fn [_ _ _] nil)
                                               :role (fn [_ _ _] "USER")
                                               :search (fn [_ _ _] [])}
-                                  :RootMutation {:ping (fn [_ _ _] true)}}})]
+                                  :RootMutation {:ping (fn [_ _ _] true)}}
+                      :auth {:RootMutation {:ping :allow}}})]
       (is (= :RootQuery (:query-type compiled)))
       (is (= :RootMutation (:mutation-type compiled)))
       (is (= [{:name :tag :args {:name "root"}}] (:schema-directives compiled)))
@@ -295,6 +296,17 @@
       (is (= [:USER :ADMIN] (mapv :name (:values (schema/get-type compiled :Role)))))
       (is (true? (:one-of? (schema/get-type compiled :FindInput))))
       (is (= #{:id :email} (set (keys (:fields (schema/get-type compiled :FindInput)))))))))
+
+
+(deftest renamed-mutation-type-fail-closed-test
+  (testing "fail-closed authorization applies to a renamed mutation root type"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"RootMutation.ping requires explicit :auth"
+          (sdl/compile-sdl
+            "schema { query: RootQuery mutation: RootMutation }
+             type RootQuery { ok: Boolean }
+             type RootMutation { ping: Boolean! }"
+            {:resolvers {:RootQuery {:ok (fn [_ _ _] true)}
+                         :RootMutation {:ping (fn [_ _ _] true)}}})))))
 
 
 (deftest unbound-root-fields-validation-test

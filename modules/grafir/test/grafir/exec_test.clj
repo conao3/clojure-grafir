@@ -113,7 +113,7 @@
       (let [res (exec/execute s "{ boom domainErr }")]
         (is (= {:boom nil :domainErr nil} (:data res)))
         (is (= 2 (count (:errors res))))
-        (is (= {:message "Internal server error" :path ["boom"]}
+        (is (= {:message "Internal server error" :path ["boom"] :extensions {:code "INTERNAL_SERVER_ERROR"}}
                (first (filter #(= ["boom"] (:path %)) (:errors res)))))
         (is (= {:message "Not found" :path ["domainErr"] :extensions {:code "NOT_FOUND"}}
                (first (filter #(= ["domainErr"] (:path %)) (:errors res)))))))
@@ -121,7 +121,7 @@
     (testing "Non-Null resolver exception bubbles to root data nil with single masked error"
       (let [res (exec/execute s "{ nonNullBoom }")]
         (is (nil? (:data res)))
-        (is (= [{:message "Internal server error" :path ["nonNullBoom"]}]
+        (is (= [{:message "Internal server error" :path ["nonNullBoom"] :extensions {:code "INTERNAL_SERVER_ERROR"}}]
                (:errors res)))))
 
     (testing "introspection __schema, __type, __typename"

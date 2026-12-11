@@ -1,5 +1,5 @@
 (ns grafir.adapter
-  "Public data-source adapter protocol and invocation helpers.
+  "Public data-source adapter protocols and invocation helpers.
 
    External adapters (such as grafir-pg) implement DataSourceAdapter to attach
    schema metadata, validate plan fields, produce offline EDN plan steps, and
@@ -32,7 +32,18 @@
 
   (execute-step
     [adapter exec-ctx step parent-rows]
-    "Execute a planned step for parent-rows and return raw rows/values."))
+    "Execute a planned step for parent-rows and return raw rows/values.
+
+     grafir reads these generic step keys (an adapter's plan-step may set or
+     override them):
+
+     - :step/adapter          registered adapter key (set by grafir)
+     - :step/batch?           true for a :child step; execute-step then returns
+                              a map from parent key value to that parent's value
+     - :step/batch-parent-key parent record field whose values key the batch map
+
+     exec-ctx carries the request ctx merged with the adapter context and the
+     remaining request budget as :timeout-ms."))
 
 
 (defn adapter?
@@ -104,3 +115,69 @@
   [schema-or-adapters adapter-key exec-ctx step parent-rows]
   (let [adapter (require-adapter schema-or-adapters adapter-key)]
     (execute-step adapter exec-ctx step parent-rows)))
+
+
+;; ---------------------------------------------------------------------------
+;; Optional planning extension (adapter-agnostic step shapes)
+;; ---------------------------------------------------------------------------
+
+(defprotocol PlanningAdapter
+  "Optional extension contract that lets an adapter decide how grafir plans
+   its fields. Adapters that do not implement it get the default behavior
+   described on `field-step-kind` and `field-parent-key`.
+
+   Every function receives a field-info map:
+
+   {:level           selection depth (0 for root fields)
+    :parent-type     parent type keyword
+    :field-name      field keyword
+    :field-def       compiled field definition (with :adapter-meta)
+    :parent-type-def compiled parent type definition
+    :target-type-def compiled definition of the field's named type}"
+
+  (plan-field-kind
+    [adapter field-info]
+    "Returns :root (an independent fetch), :child (a per-level batch fetch
+     keyed by a parent key), or nil (a plain value read from the parent record).")
+
+  (plan-parent-key
+    [adapter field-info]
+    "Returns the parent record field whose values key a :child batch fetch."))
+
+
+(defn planning-adapter?
+  "Returns true if x implements the optional PlanningAdapter protocol."
+  [x]
+  (satisfies? PlanningAdapter x))
+
+
+(defn- composite-kind?
+  [type-def]
+  (contains? #{:object :interface :union} (:kind type-def)))
+
+
+(defn field-step-kind
+  "Determines how a field bound to an adapter is planned: :root, :child, or nil.
+
+   Delegates to PlanningAdapter/plan-field-kind when implemented. Otherwise a
+   root field (level 0) is a :root step, a nested field whose named type is
+   composite is a :child step, and every other field is read from the parent."
+  [adapter field-info]
+  (if (planning-adapter? adapter)
+    (plan-field-kind adapter field-info)
+    (let [{:keys [level target-type-def]} field-info]
+      (cond
+        (zero? (long level)) :root
+        (composite-kind? target-type-def) :child
+        :else nil))))
+
+
+(defn field-parent-key
+  "Returns the parent key field for a :child step.
+
+   Delegates to PlanningAdapter/plan-parent-key when implemented. Otherwise
+   uses `:parent-key` from the field's adapter metadata, defaulting to :id."
+  [adapter field-info]
+  (if (planning-adapter? adapter)
+    (plan-parent-key adapter field-info)
+    (or (get-in field-info [:field-def :adapter-meta :parent-key]) :id)))

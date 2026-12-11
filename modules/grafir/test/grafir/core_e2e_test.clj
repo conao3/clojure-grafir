@@ -49,6 +49,7 @@
 
     (testing "Ring handler with trusted document over HTTP"
       (let [resp (handler {:request-method :post
+                           :headers {"content-type" "application/json"}
                            :auth/ctx {:user-id "42"}
                            :body (json/write-str {:documentId "get-user"
                                                   :variables {:id "42"}})})

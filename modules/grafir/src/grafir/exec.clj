@@ -53,41 +53,107 @@
                      :extensions {:code "TIMEOUT"}}))))
 
 
+(defn- remaining-timeout-ms
+  "Returns the remaining request budget in whole milliseconds (at least 1, so
+   adapters never read 0 as \"no timeout\"), or
+   nil when the request has no deadline."
+  [deadline-ns]
+  (when deadline-ns
+    (max 1 (long (Math/ceil (/ (double (- (long deadline-ns) (now-ns))) 1000000.0))))))
+
+
+(def ^:private internal-error-extensions
+  {:code "INTERNAL_SERVER_ERROR"})
+
+
+(defn- public-exception?
+  [^Throwable t]
+  (true? (:grafir/public? (ex-data t))))
+
+
+(defn report-error!
+  "Invokes the :on-error hook (if any) for an unexpected (non-public) exception."
+  [on-error ^Throwable t info]
+  (when (and (fn? on-error) (not (public-exception? t)))
+    (try
+      (on-error (assoc info :throwable t))
+      (catch Exception _ nil))))
+
+
 (defn- mask-exception
   "Converts an exception thrown during field execution into a safe GraphQL
-   error map. Preserves :message and :extensions only when {:grafir/public? true}."
-  [^Throwable t path]
-  (let [data (when (instance? clojure.lang.ExceptionInfo t)
-               (ex-data t))]
+   error map. Preserves :message and :extensions only when {:grafir/public? true}.
+   Reports unexpected exceptions to the :on-error hook of ectx."
+  [ectx ^Throwable t path step]
+  (let [data (ex-data t)]
     (if (true? (:grafir/public? data))
       (cond-> {:message (or (.getMessage t) "Error")
                :path (vec path)}
         (some? (:extensions data)) (assoc :extensions (:extensions data)))
-      {:message "Internal server error"
-       :path (vec path)})))
+      (do
+        (report-error! (:on-error ectx) t {:path (vec path)
+                                           :step (:step/id step)
+                                           :phase :execute})
+        {:message "Internal server error"
+         :path (vec path)
+         :extensions internal-error-extensions}))))
 
 
-(defn- format-pre-exec-error
+(def ^:private public-error-kinds
+  #{:syntax :limit :coercion :cost-limit :operation-selection
+    :untrusted-document :timeout :cancelled :malformed-json :method-not-allowed
+    :unsupported-media-type :payload-too-large :plan-ctx-mismatch})
+
+
+(def ^:private default-error-codes
+  {:syntax "GRAPHQL_PARSE_FAILED"
+   :limit "GRAPHQL_VALIDATION_FAILED"
+   :coercion "BAD_USER_INPUT"
+   :operation-selection "OPERATION_RESOLUTION_FAILURE"})
+
+
+(defn- with-default-code
+  [err code]
+  (if (and code (nil? (get-in err [:extensions :code])))
+    (assoc-in err [:extensions :code] code)
+    err))
+
+
+(defn format-request-errors
+  "Converts a pre-execution exception into a vector of GraphQL error maps.
+   Returns [errors public?]: public? is false for unexpected internal errors."
   [^Throwable t]
-  (let [data (when (instance? clojure.lang.ExceptionInfo t)
-               (ex-data t))
+  (let [data (ex-data t)
         ekind (:grafir/error-kind data)]
     (cond
       (= :validation ekind)
-      (vec (:errors data))
+      [(mapv #(with-default-code % "GRAPHQL_VALIDATION_FAILED") (:errors data)) true]
 
-      (or (contains? #{:syntax :limit :coercion :cost-limit :operation-selection
-                       :untrusted-document :timeout :cancelled}
-                     ekind)
+      (or (contains? public-error-kinds ekind)
           (contains? #{:masked-column-in-filter :masked-column-in-sort :masked-column-in-cursor}
                      (:grafir/error data))
           (true? (:grafir/public? data)))
-      [(cond-> {:message (or (.getMessage t) "Request error")}
-         (seq (:locations data)) (assoc :locations (:locations data))
-         (some? (:extensions data)) (assoc :extensions (:extensions data)))]
+      [[(cond-> {:message (or (.getMessage t) "Request error")}
+          (seq (:locations data)) (assoc :locations (:locations data))
+          (some? (:extensions data)) (assoc :extensions (:extensions data))
+          (and (= :coercion ekind) (seq (:path data)))
+          (assoc-in [:extensions :argumentPath] (vec (:path data)))
+          (contains? default-error-codes ekind)
+          (with-default-code (get default-error-codes ekind)))]
+       true]
 
       :else
-      [{:message "Internal server error"}])))
+      [[{:message "Internal server error"
+         :extensions internal-error-extensions}]
+       false])))
+
+
+(defn- format-pre-exec-error
+  [on-error phase ^Throwable t]
+  (let [[errors public?] (format-request-errors t)]
+    (when-not public?
+      (report-error! on-error t {:phase phase}))
+    errors))
 
 
 ;; ---------------------------------------------------------------------------
@@ -200,10 +266,24 @@
     (= :mask (:static-auth sf)) :mask
     (= :deny (:static-auth sf)) :deny
     (some? (:auth field-def))
-    (if (auth/eval-record (:auth field-def) ctx parent-val (:policies compiled-schema))
+    (if (auth/eval-record (:auth field-def) ctx parent-val (:policies compiled-schema) (:args sf))
       :allow
       (if (= :mask (:on-deny field-def)) :mask :deny))
     :else :allow))
+
+
+(defn- deny-extensions
+  "Returns the GraphQL error extensions for an authorization denial:
+   the field's :deny-code, else UNAUTHENTICATED without a principal, else FORBIDDEN."
+  [ctx field-def]
+  {:code (or (:deny-code field-def)
+             (if (auth/authenticated? ctx) "FORBIDDEN" "UNAUTHENTICATED"))})
+
+
+(defn- record-deny!
+  [ectx path field-def]
+  (when-let [codes (:deny-codes ectx)]
+    (vswap! codes assoc (vec path) (deny-extensions (:ctx ectx) field-def))))
 
 
 (defn- dedupe-preserving-order
@@ -219,16 +299,87 @@
           (recur (rest remaining) (conj seen x) (conj acc x)))))))
 
 
+(defn- list-limit-error
+  [path n max-n]
+  (ex-info (str "List result of " n " items exceeds the maximum of " max-n)
+           {:grafir/error-kind :list-limit
+            :grafir/public? true
+            :path (vec path)
+            :extensions {:code "LIST_LIMIT_EXCEEDED"
+                         :count n
+                         :max max-n}}))
+
+
+(defn- check-list-max!
+  "Throws when a list field value has more items than its effective list max
+   (REQ-5twvx). Non-list values pass through unchanged."
+  [sf path value]
+  (when-let [max-n (:list-max sf)]
+    (when (and (sequential? value) (> (count value) (long max-n)))
+      (throw (list-limit-error path (count value) max-n))))
+  value)
+
+
+(defn- step-event
+  [step kind level batch-size t0 error?]
+  (cond-> {:event :step
+           :step-id (:step/id step)
+           :step-kind kind
+           :level level
+           :batch-size batch-size
+           :duration-ms (elapsed-ms t0)}
+    error? (assoc :error? true)))
+
+
+(defn- batch-lookup
+  "Builds a parent -> value lookup from a :batch-resolve result. Accepts a map
+   keyed by parent, nil (every parent gets nil), or a sequential result with
+   exactly one entry per unique parent. Throws on any other shape."
+  [batch-res unique-parents]
+  (cond
+    (map? batch-res)
+    (fn [p] (get batch-res p))
+
+    (nil? batch-res)
+    (constantly nil)
+
+    (and (sequential? batch-res) (= (count batch-res) (count unique-parents)))
+    (let [by-parent (zipmap unique-parents batch-res)]
+      (fn [p] (get by-parent p)))
+
+    :else
+    (throw (ex-info (str ":batch-resolve returned " (if (sequential? batch-res)
+                                                      (str (count batch-res) " results for "
+                                                           (count unique-parents) " parents")
+                                                      "an unsupported result shape"))
+                    {:grafir/error-kind :batch-result-mismatch
+                     :result-count (when (sequential? batch-res) (count batch-res))
+                     :parent-count (count unique-parents)}))))
+
+
 (defn- execute-batch-group!
   "Resolves a single batched group of [inst-idx sf field-def field-path] entries.
    Returns a map of inst-idx -> {:ok? bool :value v :error err-map}."
   [ectx group]
-  (let [{:keys [schema ctx adapter-ctx steps-by-id deadline-ns on-event timeout-ms]} ectx
+  (let [{:keys [schema ctx adapter-ctx steps-by-id deadline-ns on-event]} ectx
         [_ first-sf first-fdef _] (first group)
         step (when-let [sid (:step/id first-sf)]
                (get steps-by-id sid))
         args (:args first-sf)
-        field-name (:field-name first-sf)]
+        field-name (:field-name first-sf)
+        fail-all (fn [t]
+                   ;; One failed step is one exception: report it once, then
+                   ;; record a masked error for every parent in the group.
+                   (report-error! (:on-error ectx) t {:path (vec (nth (first group) 3))
+                                                      :step (:step/id step)
+                                                      :phase :execute})
+                   (let [quiet (dissoc ectx :on-error)]
+                     (reduce
+                       (fn [acc [inst-idx _ _ fpath]]
+                         (assoc acc inst-idx {:ok? false :value nil :error (mask-exception quiet t fpath step)}))
+                       {}
+                       group)))
+        any-error? (fn [res-map] (boolean (some #(not (:ok? %)) (vals res-map))))]
     (check-deadline! deadline-ns)
     (cond
       ;; Meta introspection fields
@@ -242,8 +393,8 @@
                       :__type (introspection/introspect-type schema ctx (:name (:args sf)))
                       nil)]
               (assoc acc inst-idx {:ok? true :value v}))
-            (catch Throwable t
-              (assoc acc inst-idx {:ok? false :value nil :error (mask-exception t fpath)}))))
+            (catch Exception t
+              (assoc acc inst-idx {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
         {}
         group)
 
@@ -251,37 +402,42 @@
       (some? (:step/adapter step))
       (let [t0 (now-ns)
             parent-rows (mapv #(nth % 5) group)
+            remaining (remaining-timeout-ms deadline-ns)
             exec-ctx (cond-> (merge ctx adapter-ctx)
-                       (some? timeout-ms) (assoc :timeout-ms timeout-ms))
+                       (some? remaining) (assoc :timeout-ms remaining))
             res-map
             (try
               (let [raw-res (adapter/invoke-execute-step
                               schema (:step/adapter step) exec-ctx step parent-rows)]
-                (if (= :pg/batch-select (:step/kind step))
-                  (let [pk-field (or (:pg/parent-key-field step) :id)]
+                (if (:step/batch? step)
+                  (let [pk-field (or (:step/batch-parent-key step) :id)]
+                    (when-not (or (nil? raw-res) (map? raw-res))
+                      (throw (ex-info "Adapter batch step must return a map keyed by parent key"
+                                      {:grafir/error-kind :batch-result-mismatch
+                                       :step (:step/id step)})))
                     (reduce
-                      (fn [acc [inst-idx _ _ _ _ parent-val]]
+                      (fn [acc [inst-idx sf _ fpath _ parent-val]]
                         (let [pk (get parent-val pk-field)]
-                          (assoc acc inst-idx {:ok? true :value (get raw-res pk)})))
+                          (assoc acc inst-idx
+                                 (try
+                                   {:ok? true :value (check-list-max! sf fpath (get raw-res pk))}
+                                   (catch Exception t
+                                     {:ok? false :value nil :error (mask-exception ectx t fpath step)})))))
                       {}
                       group))
                   (reduce
-                    (fn [acc [inst-idx]]
-                      (assoc acc inst-idx {:ok? true :value raw-res}))
+                    (fn [acc [inst-idx sf _ fpath]]
+                      (assoc acc inst-idx
+                             (try
+                               {:ok? true :value (check-list-max! sf fpath raw-res)}
+                               (catch Exception t
+                                 {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                     {}
                     group)))
-              (catch Throwable t
-                (reduce
-                  (fn [acc [inst-idx _ _ fpath]]
-                    (assoc acc inst-idx {:ok? false :value nil :error (mask-exception t fpath)}))
-                  {}
-                  group)))]
-        (emit! on-event {:event :step
-                         :step-id (:step/id step)
-                         :step-kind (:step/kind step)
-                         :level (:step/level step)
-                         :batch-size (count parent-rows)
-                         :duration-ms (elapsed-ms t0)})
+              (catch Exception t
+                (fail-all t)))]
+        (emit! on-event (step-event step (:step/kind step) (:step/level step)
+                                    (count parent-rows) t0 (any-error? res-map)))
         res-map)
 
       ;; Clojure :batch-resolve loader
@@ -292,33 +448,20 @@
             res-map
             (try
               (let [batch-res ((:batch-resolve first-fdef) ctx args unique-parents)
-                    lookup (cond
-                             (map? batch-res)
-                             (fn [p] (get batch-res p))
-
-                             (and (sequential? batch-res) (= (count batch-res) (count unique-parents)))
-                             (let [by-parent (zipmap unique-parents batch-res)]
-                               (fn [p] (get by-parent p)))
-
-                             :else
-                             (fn [_] batch-res))]
+                    lookup (batch-lookup batch-res unique-parents)]
                 (reduce
-                  (fn [acc [inst-idx _ _ _ _ parent-val]]
-                    (assoc acc inst-idx {:ok? true :value (lookup parent-val)}))
+                  (fn [acc [inst-idx sf _ fpath _ parent-val]]
+                    (assoc acc inst-idx
+                           (try
+                             {:ok? true :value (check-list-max! sf fpath (lookup parent-val))}
+                             (catch Exception t
+                               {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                   {}
                   group))
-              (catch Throwable t
-                (reduce
-                  (fn [acc [inst-idx _ _ fpath]]
-                    (assoc acc inst-idx {:ok? false :value nil :error (mask-exception t fpath)}))
-                  {}
-                  group)))]
-        (emit! on-event {:event :step
-                         :step-id (:step/id step)
-                         :step-kind :batch-resolve
-                         :level (or (:step/level step) 0)
-                         :batch-size (count unique-parents)
-                         :duration-ms (elapsed-ms t0)})
+              (catch Exception t
+                (fail-all t)))]
+        (emit! on-event (step-event step :batch-resolve (or (:step/level step) 0)
+                                    (count unique-parents) t0 (any-error? res-map)))
         res-map)
 
       ;; Standard Clojure :resolve
@@ -327,28 +470,28 @@
             resolve-fn (:resolve first-fdef)
             res-map
             (reduce
-              (fn [acc [inst-idx _ _ fpath _ parent-val]]
+              (fn [acc [inst-idx sf _ fpath _ parent-val]]
                 (check-deadline! deadline-ns)
                 (try
                   (let [[v _] (unwrap-resolver-result (resolve-fn ctx args parent-val))]
-                    (assoc acc inst-idx {:ok? true :value v}))
-                  (catch Throwable t
-                    (assoc acc inst-idx {:ok? false :value nil :error (mask-exception t fpath)}))))
+                    (assoc acc inst-idx {:ok? true :value (check-list-max! sf fpath v)}))
+                  (catch Exception t
+                    (assoc acc inst-idx {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
               {}
               group)]
-        (emit! on-event {:event :step
-                         :step-id (:step/id step)
-                         :step-kind :resolve
-                         :level (or (:step/level step) 0)
-                         :batch-size (count group)
-                         :duration-ms (elapsed-ms t0)})
+        (emit! on-event (step-event step :resolve (or (:step/level step) 0)
+                                    (count group) t0 (any-error? res-map)))
         res-map)
 
       ;; Default map property lookup
       :else
       (reduce
-        (fn [acc [inst-idx _ _ _ _ parent-val]]
-          (assoc acc inst-idx {:ok? true :value (default-field-lookup parent-val field-name)}))
+        (fn [acc [inst-idx sf _ fpath _ parent-val]]
+          (assoc acc inst-idx
+                 (try
+                   {:ok? true :value (check-list-max! sf fpath (default-field-lookup parent-val field-name))}
+                   (catch Exception t
+                     {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
         {}
         group))))
 
@@ -363,26 +506,41 @@
   (let [{:keys [schema all-types ctx field-errors]} ectx
         non-null? (schema/non-null-type? field-type)
         inner (unwrap-non-null field-type)
-        base-meta (assoc node-meta :non-null? non-null?)]
+        list-max (:list-max node-meta)
+        base-meta (-> node-meta
+                      (dissoc :list-max)
+                      (assoc :non-null? non-null?))]
     (cond
       (nil? val)
       (assoc base-meta :null? true)
 
       ;; List type (handles nested lists too)
       (and (vector? inner) (= :list (first inner)))
-      (if-not (sequential? val)
+      (cond
+        (not (sequential? val))
         (do
           (vswap! field-errors assoc (vec path)
-                  {:message "Internal server error" :path (vec path)})
+                  {:message "Internal server error"
+                   :path (vec path)
+                   :extensions internal-error-extensions})
           (assoc base-meta :null? true))
+
+        (and list-max (> (count val) (long list-max)))
+        (do
+          (vswap! field-errors assoc (vec path)
+                  (mask-exception ectx (list-limit-error path (count val) list-max) path nil))
+          (assoc base-meta :null? true))
+
+        :else
         (let [elem-type (second inner)
               items (vec (map-indexed
                            (fn [i item]
                              (build-value-node
                                ectx elem-type item
-                               {:auth :allow
-                                :internal? false
-                                :shape-children (:shape-children node-meta)}
+                               (cond-> {:auth :allow
+                                        :internal? false
+                                        :shape-children (:shape-children node-meta)}
+                                 list-max (assoc :list-max list-max))
                                (conj path i)
                                child-collector))
                            val))]
@@ -399,8 +557,8 @@
               (if (nil? ser)
                 (assoc base-meta :null? true)
                 (assoc base-meta :value ser)))
-            (catch Throwable t
-              (vswap! field-errors assoc (vec path) (mask-exception t path))
+            (catch Exception t
+              (vswap! field-errors assoc (vec path) (mask-exception ectx t path nil))
               (assoc base-meta :null? true)))
 
           (:object :interface :union)
@@ -408,7 +566,9 @@
             (if-not concrete
               (do
                 (vswap! field-errors assoc (vec path)
-                        {:message "Internal server error" :path (vec path)})
+                        {:message "Internal server error"
+                         :path (vec path)
+                         :extensions internal-error-extensions})
                 (assoc base-meta :null? true))
               (let [cid (count @child-collector)]
                 (vswap! child-collector conj {:id cid
@@ -529,7 +689,7 @@
             (reduce
               (fn [acc {:keys [id concrete-type]}]
                 (let [entries (get @inst-fields id)
-                      nodes (mapv (fn [{:keys [sf decision path]}]
+                      nodes (mapv (fn [{:keys [sf decision path field-def]}]
                                     (let [rkey (:response-key sf)
                                           internal? (boolean (:internal? sf))
                                           non-null? (boolean (:non-null? sf))]
@@ -542,11 +702,13 @@
                                          :null? true}
 
                                         :deny
-                                        {:name rkey
-                                         :non-null? non-null?
-                                         :internal? internal?
-                                         :auth :deny
-                                         :null? true}
+                                        (do
+                                          (record-deny! ectx path field-def)
+                                          {:name rkey
+                                           :non-null? non-null?
+                                           :internal? internal?
+                                           :auth :deny
+                                           :null? true})
 
                                         :allow
                                         (let [bkey [(:step/id sf) concrete-type (:parent-type sf) (:field-name sf) (:args sf) (:meta-field? sf)]
@@ -557,6 +719,7 @@
                                               {:name rkey
                                                :internal? internal?
                                                :auth :allow
+                                               :list-max (:list-max sf)
                                                :shape-children (:children sf)}
                                               path
                                               child-collector)
@@ -587,12 +750,102 @@
 ;; Serial Root Mutation Execution (REQ-hho2d)
 ;; ---------------------------------------------------------------------------
 
+(defn- path-under?
+  [prefix path]
+  (and (>= (count path) (count prefix))
+       (= prefix (subvec (vec path) 0 (count prefix)))))
+
+
+(defn- errors-under?
+  [field-errors-map prefix]
+  (boolean (some #(path-under? prefix %) (keys field-errors-map))))
+
+
+(defn- run-mutation-field
+  "Executes one root mutation field and its post-mutation selection set.
+   ctx-overrides (from a :wrap-mutation hook, such as an open transaction) are merged
+   into ctx and adapter-ctx. Returns {:node raw-node :failed? bool}."
+  [ectx root-type-kw sf fdef ctx-overrides]
+  (let [{:keys [on-event steps-by-id field-errors deny-codes]} ectx
+        ectx (if (map? ctx-overrides)
+               (-> ectx
+                   (update :ctx merge ctx-overrides)
+                   (update :adapter-ctx merge ctx-overrides))
+               ectx)
+        ctx (:ctx ectx)
+        rkey (:response-key sf)
+        fpath [(:response-name sf)]
+        non-null? (boolean (:non-null? sf))
+        internal? (boolean (:internal? sf))
+        t0 (now-ns)
+        step (when-let [sid (:step/id sf)] (get steps-by-id sid))
+        args (:args sf)
+        outcome
+        (try
+          (let [raw (cond
+                      (:meta-field? sf)
+                      (case (:field-name sf)
+                        :__typename (introspection/introspect-typename root-type-kw)
+                        nil)
+
+                      (fn? (:resolve fdef))
+                      ((:resolve fdef) ctx args nil)
+
+                      :else nil)
+                [v ctx-updates] (unwrap-resolver-result raw)]
+            {:ok? true :value (check-list-max! sf fpath v) :ctx-updates ctx-updates})
+          (catch Exception t
+            {:ok? false :value nil :error (mask-exception ectx t fpath step)}))]
+    (emit! on-event (step-event step :mutation 0 1 t0 (not (:ok? outcome))))
+    (if (:ok? outcome)
+      (let [child-ectx (if (map? (:ctx-updates outcome))
+                         (-> ectx
+                             (update :ctx merge (:ctx-updates outcome))
+                             (update :adapter-ctx merge (:ctx-updates outcome)))
+                         ectx)
+            child-collector (volatile! [])
+            node (build-value-node
+                   child-ectx (:type sf) (:value outcome)
+                   {:name rkey
+                    :internal? internal?
+                    :auth :allow
+                    :list-max (:list-max sf)
+                    :shape-children (:children sf)}
+                   fpath
+                   child-collector)
+            next-instances @child-collector
+            resolved-children (if (seq next-instances)
+                                (execute-instances-level-by-level child-ectx next-instances)
+                                {})
+            spliced (splice-resolved-children node resolved-children)]
+        {:node spliced
+         ;; A field fails when it recorded an error, or when shaping its
+         ;; subtree yields an error (a runtime denial or a Non-Null null).
+         :failed? (boolean
+                    (or (errors-under? @field-errors fpath)
+                        (and (fn? (:wrap-mutation ectx))
+                             (or (and deny-codes (errors-under? @deny-codes fpath))
+                                 (seq (:errors (kernel/shape-result {:children [spliced]})))))))})
+      (do
+        (when-let [err (:error outcome)]
+          (vswap! field-errors assoc fpath err))
+        {:node {:name rkey :non-null? non-null? :internal? internal? :auth :allow :null? true}
+         :failed? true}))))
+
+
 (defn- execute-mutations-serially
   "Executes root Mutation fields strictly serially in document order.
    Propagates :grafir/ctx-updates from each mutation resolver into the
-   post-mutation selection set's ctx and adapter-ctx."
+   post-mutation selection set's ctx and adapter-ctx.
+
+   When (:wrap-mutation ectx) is a function, each root mutation field and its
+   post-mutation selection set run inside (wrap-mutation ctx field-info thunk).
+   The thunk takes an optional ctx-overrides map (for example an open transaction),
+   and throws when the mutation or its selection set records an error, so a
+   wrapper such as next.jdbc/with-transaction rolls back. A rolled back field
+   resolves to null."
   [ectx root-type-kw root-shape-fields]
-  (let [{:keys [schema all-types ctx steps-by-id deadline-ns on-event field-errors]} ectx]
+  (let [{:keys [schema all-types ctx deadline-ns field-errors wrap-mutation]} ectx]
     (mapv
       (fn [sf]
         (check-deadline! deadline-ns)
@@ -607,58 +860,51 @@
             {:name rkey :non-null? non-null? :internal? internal? :auth :mask :null? true}
 
             :deny
-            {:name rkey :non-null? non-null? :internal? internal? :auth :deny :null? true}
+            (do
+              (record-deny! ectx fpath fdef)
+              {:name rkey :non-null? non-null? :internal? internal? :auth :deny :null? true})
 
             :allow
-            (let [t0 (now-ns)
-                  step (when-let [sid (:step/id sf)] (get steps-by-id sid))
-                  args (:args sf)
-                  outcome
-                  (try
-                    (let [raw (cond
-                                (:meta-field? sf)
-                                (case (:field-name sf)
-                                  :__typename (introspection/introspect-typename root-type-kw)
-                                  nil)
+            (if-not (fn? wrap-mutation)
+              (:node (run-mutation-field ectx root-type-kw sf fdef nil))
+              (let [result (volatile! nil)
+                    run-field (fn [overrides]
+                                (let [r (run-mutation-field ectx root-type-kw sf fdef overrides)]
+                                  (vreset! result r)
+                                  (when (:failed? r)
+                                    (throw (ex-info "Mutation rolled back"
+                                                    {:grafir/mutation-rollback true})))
+                                  (:node r)))
+                    thunk (fn
+                            ([] (run-field nil))
+                            ([overrides] (run-field overrides)))
+                    field-info {:type root-type-kw
+                                :field (:field-name sf)
+                                :response-key rkey
+                                :path fpath
+                                :args (:args sf)}
+                    null-node {:name rkey :non-null? non-null? :internal? internal? :auth :allow :null? true}]
+                (try
+                  (let [node (wrap-mutation ctx field-info thunk)
+                        r @result]
+                    (cond
+                      (nil? r)
+                      (do
+                        (vswap! field-errors assoc fpath
+                                (mask-exception ectx (ex-info ":wrap-mutation did not call its thunk"
+                                                              {:grafir/error-kind :wrap-mutation})
+                                                fpath nil))
+                        null-node)
 
-                                (fn? (:resolve fdef))
-                                ((:resolve fdef) ctx args nil)
-
-                                :else nil)
-                          [v ctx-updates] (unwrap-resolver-result raw)]
-                      {:ok? true :value v :ctx-updates ctx-updates})
-                    (catch Throwable t
-                      {:ok? false :value nil :error (mask-exception t fpath)}))]
-              (emit! on-event {:event :step
-                               :step-id (:step/id step)
-                               :step-kind :mutation
-                               :level 0
-                               :batch-size 1
-                               :duration-ms (elapsed-ms t0)})
-              (if (:ok? outcome)
-                (let [child-ectx (if (map? (:ctx-updates outcome))
-                                   (-> ectx
-                                       (update :ctx merge (:ctx-updates outcome))
-                                       (update :adapter-ctx merge (:ctx-updates outcome)))
-                                   ectx)
-                      child-collector (volatile! [])
-                      node (build-value-node
-                             child-ectx (:type sf) (:value outcome)
-                             {:name rkey
-                              :internal? internal?
-                              :auth :allow
-                              :shape-children (:children sf)}
-                             fpath
-                             child-collector)
-                      next-instances @child-collector
-                      resolved-children (if (seq next-instances)
-                                          (execute-instances-level-by-level child-ectx next-instances)
-                                          {})]
-                  (splice-resolved-children node resolved-children))
-                (do
-                  (when-let [err (:error outcome)]
-                    (vswap! field-errors assoc fpath err))
-                  {:name rkey :non-null? non-null? :internal? internal? :auth :allow :null? true}))))))
+                      (:failed? r) null-node
+                      :else node))
+                  (catch Exception t
+                    (if (:grafir/mutation-rollback (ex-data t))
+                      null-node
+                      (do
+                        (when-not (contains? @field-errors fpath)
+                          (vswap! field-errors assoc fpath (mask-exception ectx t fpath nil)))
+                        null-node)))))))))
       root-shape-fields)))
 
 
@@ -667,16 +913,25 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- build-static-denied-tree
-  [root-shape-fields]
+  "Builds the raw tree for a plan whose root was statically denied (a denied
+   Non-Null Query root field, or any denied Mutation root field). Denied
+   fields record an authorization error; every other field is null without
+   an error because the root data is null."
+  [ectx root-type-kw root-shape-fields mutation?]
   {:children
    (mapv (fn [sf]
-           (let [sa (:static-auth sf)]
-             (if (= :deny sa)
-               {:name (:response-key sf)
-                :non-null? (boolean (:non-null? sf))
-                :internal? (boolean (:internal? sf))
-                :auth :deny
-                :null? true}
+           (let [sa (:static-auth sf)
+                 path [(:response-name sf)]]
+             ;; A statically masked root Mutation field still blocks every
+             ;; mutation, so it reports an error rather than a silent null.
+             (if (or (= :deny sa) (and mutation? (= :mask sa)))
+               (do
+                 (record-deny! ectx path (lookup-schema-field-def (:all-types ectx) root-type-kw sf))
+                 {:name (:response-key sf)
+                  :non-null? (boolean (:non-null? sf))
+                  :internal? (boolean (:internal? sf))
+                  :auth :deny
+                  :null? true})
                {:name (:response-key sf)
                 :non-null? false
                 :internal? (boolean (:internal? sf))
@@ -720,6 +975,50 @@
 ;; Public Executor API
 ;; ---------------------------------------------------------------------------
 
+(defn- apply-deny-codes
+  "Attaches authorization extensions to the kernel's denial errors by exact path."
+  [shaped deny-codes]
+  (if (and (seq deny-codes) (seq (:errors shaped)))
+    (update shaped :errors
+            (fn [errs]
+              (mapv (fn [err]
+                      (if-let [ext (and (= "Not authorized" (:message err))
+                                        (nil? (:extensions err))
+                                        (get deny-codes (:path err)))]
+                        (assoc err :extensions ext)
+                        err))
+                    errs)))
+    shaped))
+
+
+(defn- plan-ir?
+  [x]
+  (and (map? x) (contains? x :plan/version)))
+
+
+(defn- guard-plan-ctx
+  "Ensures a pre-compiled Plan IR matches the execution ctx. A plan produced by
+   grafir.plan/explain records the ctx it was planned for in its metadata;
+   when it differs from ctx the plan is re-planned from its recorded source.
+   A plan without that metadata (for example after an EDN round trip) or
+   without a source is rejected, so static authorization and adapter queries
+   never reuse another principal's decisions."
+  [compiled-schema plan ctx deadline-ns]
+  (let [m (meta plan)]
+    (if (and (contains? m :grafir/ctx)
+             (= (:grafir/ctx m) ctx))
+      plan
+      (if-let [source (:grafir/source m)]
+        (plan/explain compiled-schema source
+                      (assoc (:grafir/plan-opts m)
+                             :ctx ctx
+                             :deadline-ns deadline-ns))
+        (throw (ex-info "Pre-compiled plan does not match the execution ctx"
+                        {:grafir/error-kind :plan-ctx-mismatch
+                         :grafir/public? true
+                         :extensions {:code "PLAN_CTX_MISMATCH"}}))))))
+
+
 (defn execute
   "Executes a GraphQL query string, parsed AST, trusted-store entry, or
    pre-compiled Plan IR against compiled-schema.
@@ -732,14 +1031,24 @@
    - :max-cost       optional maximum allowed static cost bound
    - :timeout-ms     optional per-request timeout in milliseconds
    - :on-event       optional telemetry callback (fn [event-map] ...)
+   - :on-error       optional callback (fn [{:keys [throwable path step phase]}] ...)
+                     invoked for every unexpected exception that is masked
    - :adapter-ctx    optional extra context merged for data-source adapters
+   - :wrap-mutation  optional (fn [ctx field-info thunk] ...) wrapping each
+                     root mutation field and its selection set (see
+                     execute-mutations-serially)
+
+   A pre-compiled Plan IR is re-planned (or rejected) when it was planned for
+   a different ctx.
 
    Returns {:data ...} or {:data ... :errors [...]} (or {:errors [...]} on
    pre-execution errors)."
   ([compiled-schema query-or-plan]
    (execute compiled-schema query-or-plan nil))
   ([compiled-schema query-or-plan opts]
-   (let [{:keys [variables operation-name ctx limits max-cost timeout-ms on-event adapter-ctx]} opts
+   (let [{:keys [variables operation-name ctx limits max-cost timeout-ms on-event on-error
+                 adapter-ctx wrap-mutation]} opts
+         ctx (or ctx {})
          total-t0 (now-ns)
          deadline-ns (when (some? timeout-ms)
                        (+ total-t0 (* (long timeout-ms) 1000000)))
@@ -747,8 +1056,8 @@
          (try
            (check-deadline! deadline-ns)
            (let [compiled-plan
-                 (if (and (map? query-or-plan) (contains? query-or-plan :plan/version))
-                   query-or-plan
+                 (if (plan-ir? query-or-plan)
+                   (guard-plan-ctx compiled-schema query-or-plan ctx deadline-ns)
                    (let [trusted? (and (map? query-or-plan) (contains? query-or-plan :trusted/id))
                          doc (cond
                                trusted? (:ast query-or-plan)
@@ -787,8 +1096,8 @@
                                       :depth (:plan/depth p)})
                      p))]
              {:ok? true :plan compiled-plan})
-           (catch Throwable t
-             {:ok? false :errors (format-pre-exec-error t)}))]
+           (catch Exception t
+             {:ok? false :errors (format-pre-exec-error on-error :plan t)}))]
      (if-not (:ok? pre-result)
        (do
          (emit! on-event {:event :complete
@@ -800,42 +1109,54 @@
              root-type (get-in p [:plan/shape :root])
              root-fields (get-in p [:plan/shape :fields])
              field-errors (volatile! {})
+             deny-codes (volatile! {})
+             all-types (introspection/all-types compiled-schema)
+             ectx {:schema compiled-schema
+                   :all-types all-types
+                   :ctx ctx
+                   :adapter-ctx (or adapter-ctx {})
+                   :steps-by-id (into {} (map (juxt :step/id identity)) (:plan/steps p))
+                   :deadline-ns deadline-ns
+                   :on-event on-event
+                   :on-error on-error
+                   :wrap-mutation wrap-mutation
+                   :field-errors field-errors
+                   :deny-codes deny-codes}
+             root-denied? (= :denied (get-in p [:plan/auth :status]))
              result
              (try
                (check-deadline! deadline-ns)
                (let [raw-tree
-                     (if (= :denied (get-in p [:plan/auth :status]))
-                       (build-static-denied-tree root-fields)
-                       (let [all-types (introspection/all-types compiled-schema)
-                             steps-by-id (into {} (map (juxt :step/id identity)) (:plan/steps p))
-                             ectx {:schema compiled-schema
-                                   :all-types all-types
-                                   :ctx (or ctx {})
-                                   :adapter-ctx (or adapter-ctx {})
-                                   :steps-by-id steps-by-id
-                                   :deadline-ns deadline-ns
-                                   :timeout-ms timeout-ms
-                                   :on-event on-event
-                                   :field-errors field-errors}]
-                         (if (= :mutation op-type)
-                           {:children (execute-mutations-serially ectx root-type root-fields)}
-                           (let [root-map (execute-instances-level-by-level
-                                            ectx
-                                            [{:id 0
-                                              :parent-val nil
-                                              :concrete-type root-type
-                                              :path []
-                                              :shape-fields root-fields}])]
-                             {:children (get root-map 0 [])}))))
+                     (cond
+                       root-denied?
+                       (build-static-denied-tree ectx root-type root-fields (= :mutation op-type))
+
+                       (= :mutation op-type)
+                       {:children (execute-mutations-serially ectx root-type root-fields)}
+
+                       :else
+                       (let [root-map (execute-instances-level-by-level
+                                        ectx
+                                        [{:id 0
+                                          :parent-val nil
+                                          :concrete-type root-type
+                                          :path []
+                                          :shape-fields root-fields}])]
+                         {:children (get root-map 0 [])}))
                      _ (check-deadline! deadline-ns)
                      st0 (now-ns)
                      shaped (kernel/shape-result raw-tree)
-                     final (merge-shaped-errors shaped @field-errors)]
+                     final (-> shaped
+                               (merge-shaped-errors @field-errors)
+                               (apply-deny-codes @deny-codes))
+                     final (if (and root-denied? (= :mutation op-type))
+                             (assoc final :data nil)
+                             final)]
                  (emit! on-event {:event :shape :duration-ms (elapsed-ms st0)})
                  final)
-               (catch Throwable t
+               (catch Exception t
                  {:data nil
-                  :errors (format-pre-exec-error t)}))]
+                  :errors (format-pre-exec-error on-error :execute t)}))]
          (emit! on-event {:event :complete
                           :duration-ms (elapsed-ms total-t0)
                           :error-count (count (:errors result))})

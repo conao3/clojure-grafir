@@ -104,31 +104,6 @@
          (or (nil? include-dir) (true? (coerce-directive-if compiled-schema include-dir coerced-vars))))))
 
 
-(defn- normalize-schema-for-coerce
-  "Removes nil :default keys from input-object fields where :has-default? is
-   false so grafir.gql.coerce does not inject omitted optional fields as nil."
-  [compiled-schema]
-  (update compiled-schema :types
-          (fn [types]
-            (reduce-kv
-              (fn [acc tk tdef]
-                (if (= :input-object (:kind tdef))
-                  (assoc acc tk
-                         (update tdef :fields
-                                 (fn [fields]
-                                   (reduce-kv
-                                     (fn [facc fk fdef]
-                                       (assoc facc fk
-                                              (if (false? (:has-default? fdef))
-                                                (dissoc fdef :default)
-                                                fdef)))
-                                     {}
-                                     fields))))
-                  (assoc acc tk tdef)))
-              {}
-              types))))
-
-
 (defn- coerce-field-args
   [coerce-schema field-def ast-args coerced-vars]
   (let [arg-defs (:args field-def)
@@ -292,86 +267,56 @@
 
 
 ;; ---------------------------------------------------------------------------
-;; Adapter Helpers (matched to grafir-pg)
+;; Adapter Helpers
 ;; ---------------------------------------------------------------------------
+
+(defn- adapter-field-info
+  [all-types parent-type-kw field-name field-def level]
+  {:level level
+   :parent-type parent-type-kw
+   :field-name field-name
+   :field-def field-def
+   :parent-type-def (get all-types parent-type-kw)
+   :target-type-def (get all-types (schema/unwrap-type (:type field-def)))})
+
 
 (defn- adapter-step-kind
   "Determines whether a field selection should be planned as an adapter step:
-   returns :root, :child, or nil (plain column / Clojure resolver)."
-  [compiled-schema all-types _parent-type-kw field-def level]
-  (when-let [adapter-key (:adapter field-def)]
-    (when (and (adapter/get-adapter compiled-schema adapter-key)
-               (not (:resolve field-def))
-               (not (:batch-resolve field-def)))
-      (let [target-type-kw (schema/unwrap-type (:type field-def))
-            target-type-def (get all-types target-type-kw)
-            fmeta (:adapter-meta field-def)
-            tmeta (:adapter-meta target-type-def)
-            table (or (:pg/table fmeta) (:pg/table tmeta))
-            has-relation? (or (some? (:pg/fk fmeta))
-                              (some? (:pg/join fmeta))
-                              (some? (:pg/table fmeta)))]
-        (cond
-          (and (zero? (long level)) (some? table))
-          :root
-
-          (and (pos? (long level))
-               (or has-relation?
-                   (and (= :object (:kind target-type-def)) (some? table))))
-          :child
-
-          :else nil)))))
+   returns :root, :child, or nil (plain value / Clojure resolver)."
+  [compiled-schema field-info]
+  (let [field-def (:field-def field-info)]
+    (when-let [adapter-key (:adapter field-def)]
+      (when-let [adp (adapter/get-adapter compiled-schema adapter-key)]
+        (when (and (not (:resolve field-def))
+                   (not (:batch-resolve field-def)))
+          (adapter/field-step-kind adp field-info))))))
 
 
-(defn- collect-col-types
-  [target-type-def]
-  (let [pk (or (get-in target-type-def [:adapter-meta :pg/pk]) :id)
-        pk-type (get-in target-type-def [:adapter-meta :pg/pk-type])
-        from-fields (reduce-kv
-                      (fn [acc fk fdef]
-                        (if-let [pt (get-in fdef [:adapter-meta :pg/type])]
-                          (let [col (or (get-in fdef [:adapter-meta :pg/column]) fk)]
-                            (assoc acc fk pt col pt))
-                          acc))
-                      {}
-                      (:fields target-type-def))]
-    (cond-> from-fields
-      (some? pk-type) (assoc pk pk-type))))
+(defn- masked-fields
+  [type-def]
+  (into #{}
+        (keep (fn [[fk fdef]]
+                (when (= :mask (:on-deny fdef)) fk)))
+        (:fields type-def)))
 
 
-(defn- build-adapter-columns
-  "Builds the :columns vector for an adapter step (grafir-pg compatible)
-   from the selected child fields on target-type-def."
-  [target-type-def child-shape-fields]
-  (let [type-fields (:fields target-type-def)
-        pk (or (get-in target-type-def [:adapter-meta :pg/pk]) :id)
-        seen (volatile! #{})
-        cols (volatile! [])
-        add-col! (fn [fkw]
-                   (when-not (contains? @seen fkw)
-                     (when-let [fdef (get type-fields fkw)]
-                       ;; Only include scalar/enum or direct column fields (not child relation steps)
-                       (when-not (or (get-in fdef [:adapter-meta :pg/fk])
-                                     (get-in fdef [:adapter-meta :pg/join])
-                                     (:resolve fdef)
-                                     (:batch-resolve fdef))
-                         (vswap! seen conj fkw)
-                         (let [fmeta (:adapter-meta fdef)
-                               col-spec (cond-> {:field fkw
-                                                 :column (or (:pg/column fmeta) fkw)}
-                                          (:pg/type fmeta) (assoc :pg-type (:pg/type fmeta))
-                                          (some? (:auth fdef)) (assoc :auth (:auth fdef)
-                                                                      :on-deny (:on-deny fdef)))]
-                           (vswap! cols conj col-spec))))))]
-    (doseq [sf child-shape-fields]
-      (when-not (:meta-field? sf)
-        (add-col! (:field-name sf))))
-    ;; Ensure at least one column (the pk) is always selected
-    (when (empty? @cols)
-      (if (contains? type-fields pk)
-        (add-col! pk)
-        (vswap! cols conj {:field pk :column pk})))
-    @cols))
+(defn- introspection-list-max
+  "Upper bound on every introspection list (types, fields, arguments, enum
+   values, interfaces, possible types, directives, and directive locations),
+   derived from the compiled schema so introspection results always respect
+   the static cost bound."
+  [compiled-schema all-types]
+  (let [count-args (fn [defs] (reduce max 0 (map (comp count :args) defs)))]
+    (max (count all-types)
+         (count (:directives compiled-schema))
+         (count-args (vals (:directives compiled-schema)))
+         (reduce max 0
+                 (map (fn [tdef]
+                        (max (count (:fields tdef))
+                             (count (:values tdef))
+                             (count (:interfaces tdef))
+                             (count-args (vals (:fields tdef)))))
+                      (vals all-types))))))
 
 
 (defn- effective-list-max
@@ -390,7 +335,7 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- eval-field-static-auth
-  [compiled-schema field-def ctx]
+  [compiled-schema field-def ctx args]
   (let [policies (:policies compiled-schema)
         fname (:name field-def)]
     (cond
@@ -401,7 +346,7 @@
 
         (some? (:introspection-auth compiled-schema))
         (let [rule (:introspection-auth compiled-schema)
-              res (auth/static-eval rule ctx policies)]
+              res (auth/static-eval rule ctx policies args)]
           {:decision res :rule rule :on-deny :error})
 
         :else
@@ -409,11 +354,35 @@
 
       (some? (:auth field-def))
       (let [rule (:auth field-def)
-            res (auth/static-eval rule ctx policies)]
+            res (auth/static-eval rule ctx policies args)]
         {:decision res :rule rule :on-deny (or (:on-deny field-def) :error)})
 
       :else
       {:decision :allow :rule nil :on-deny (or (:on-deny field-def) :error)})))
+
+
+(defn- list-depth
+  "Returns the number of list wrappers in type-expr."
+  [type-expr]
+  (cond
+    (schema/non-null-type? type-expr) (recur (second type-expr))
+    (and (vector? type-expr) (= :list (first type-expr))) (inc (long (list-depth (second type-expr))))
+    :else 0))
+
+
+(defn- cost-node-for
+  "Builds the CostNode for a field. A list field gets one item wrapper node per
+   list nesting level (self cost 1), so the bound counts every shaped list item
+   node in addition to the item's own children."
+  [field-type factor child-costs]
+  (let [depth (long (list-depth field-type))]
+    (if (zero? depth)
+      {:self-cost 1 :max-factor 1 :children child-costs}
+      (loop [d depth
+             inner {:self-cost 1 :max-factor 1 :children child-costs}]
+        (if (= 1 d)
+          {:self-cost 1 :max-factor factor :children [inner]}
+          (recur (dec d) {:self-cost 1 :max-factor factor :children [inner]}))))))
 
 
 (defn- plan-selection-set
@@ -422,6 +391,8 @@
   [pstate parent-type-kw merged-sels level parent-step-id path-prefix]
   (let [{:keys [schema all-types fragments ctx steps auth-predicates root-denied? next-step-id]} pstate
         parent-type-def (get all-types parent-type-kw)
+        mutation-root? (and (zero? (long level))
+                            (= :mutation (:op-type pstate)))
         results (volatile! [])
         cost-children (volatile! [])
         max-depth (volatile! level)
@@ -444,7 +415,7 @@
             target-type-def (get all-types named-type)
             non-null? (schema/non-null-type? field-type)
             list? (schema/list-type? field-type)
-            {:keys [decision rule on-deny]} (eval-field-static-auth schema field-def ctx)
+            {:keys [decision rule on-deny]} (eval-field-static-auth schema field-def ctx args)
             field-depth (inc (long level))]
         (when (> field-depth (long @max-depth))
           (vreset! max-depth field-depth))
@@ -455,31 +426,34 @@
                                         :rule rule
                                         :on-deny on-deny
                                         :static decision}))
-        ;; Check root static denial
+        ;; Root static denial that empties the whole response: any denied root
+        ;; Mutation field (no side effects may run), or a denied Non-Null root
+        ;; Query field (null bubbles to the root data).
         (when (and (zero? (long level))
                    (= :deny decision)
-                   (= :error on-deny))
+                   (or mutation-root?
+                       (and non-null? (= :error on-deny))))
           (vreset! root-denied? true))
+        (when (and (zero? (long level)) (= :deny decision))
+          (vreset! (:root-partial? pstate) true))
 
         (let [static-denied? (= :deny decision)
+              field-info (adapter-field-info all-types parent-type field-name field-def level)
               adapter-kind (when-not static-denied?
-                             (adapter-step-kind schema all-types parent-type field-def level))
+                             (adapter-step-kind schema field-info))
               ;; Validate adapter field at plan time (e.g. masked column in filter/sort/cursor)
-              _ (when (and adapter-kind (:adapter field-def))
-                  (let [tmeta (:adapter-meta target-type-def)
-                        field-ir (assoc field-def
+              _ (when adapter-kind
+                  (let [field-ir (assoc field-def
                                         :target-type target-type-def
-                                        :pg/pk (:pg/pk tmeta))
-                        auth-meta {:masked-fields (:pg/masked-fields tmeta)
-                                   :masked-columns (:pg/masked-columns tmeta)}]
+                                        :parent-type-def parent-type-def)
+                        auth-meta {:masked-fields (masked-fields target-type-def)}]
                     (adapter/invoke-validate-plan-field schema (:adapter field-def) field-ir args auth-meta)))
               ;; Allocate step id before recursing so child steps can depend on us
               emit-step? (and (not static-denied?)
                               (or (some? adapter-kind)
                                   (some? (:batch-resolve field-def))
                                   (some? (:resolve field-def))
-                                  (and (zero? (long level))
-                                       (= :Mutation parent-type))
+                                  mutation-root?
                                   (contains? #{:__schema :__type} field-name)))
               step-id (when emit-step?
                         (let [id @next-step-id]
@@ -495,13 +469,16 @@
                                   (contains? #{:object :interface :union} (:kind target-type-def)))
                          (let [combined-ss {:kind :selection-set
                                             :selections (vec (mapcat :selections selection-sets))}
-                               sub-sels (collect-selections (:coerce-schema pstate) all-types fragments named-type combined-ss (:coerced-vars pstate) (:deadline-ns pstate))]
+                               sub-sels (collect-selections schema all-types fragments named-type combined-ss (:coerced-vars pstate) (:deadline-ns pstate))]
                            (plan-selection-set pstate named-type sub-sels field-depth
                                                (or step-id parent-step-id) field-path)))
               ;; Inject any parent keys required by child adapter steps into sub-plan's shape fields
+              injected-keys (if sub-plan
+                              (let [existing-sub (into #{} (map :field-name) (:shape-fields sub-plan))]
+                                (vec (sort (remove existing-sub (:required-parent-keys sub-plan)))))
+                              [])
               sub-shape-fields (if sub-plan
-                                 (let [existing-sub (into #{} (map :field-name) (:shape-fields sub-plan))
-                                       needed-keys (remove existing-sub (:required-parent-keys sub-plan))
+                                 (let [needed-keys injected-keys
                                        injected (mapv (fn [pk]
                                                         (let [pk-fdef (get-in target-type-def [:fields pk])]
                                                           {:response-key pk
@@ -522,11 +499,8 @@
 
           ;; Record required parent key if this is a child adapter step
           (when (= :child adapter-kind)
-            (let [fmeta (:adapter-meta field-def)
-                  pk-field (or (:pg/parent-key fmeta)
-                               (get-in parent-type-def [:adapter-meta :pg/pk])
-                               :id)]
-              (vswap! req-parent-keys conj pk-field)))
+            (vswap! req-parent-keys conj
+                    (adapter/field-parent-key (adapter/get-adapter schema (:adapter field-def)) field-info)))
 
           ;; Populate planned step
           (when emit-step?
@@ -534,48 +508,37 @@
                   step-map
                   (cond
                     (some? adapter-kind)
-                    (let [fmeta (:adapter-meta field-def)
-                          tmeta (:adapter-meta target-type-def)
-                          table (or (:pg/table fmeta) (:pg/table tmeta))
-                          pk (or (:pg/pk tmeta) :id)
-                          pk-type (:pg/pk-type tmeta)
-                          parent-key-field (or (:pg/parent-key fmeta)
-                                               (get-in parent-type-def [:adapter-meta :pg/pk])
-                                               :id)
-                          parent-key-type (or (:pg/parent-key-type fmeta)
-                                              (get-in parent-type-def [:adapter-meta :pg/pk-type])
-                                              (get-in parent-type-def [:fields parent-key-field :adapter-meta :pg/type]))
-                          columns (build-adapter-columns target-type-def sub-shape-fields)
-                          col-types (collect-col-types target-type-def)
-                          row-authz (or (:pg/row-authz fmeta) (:pg/row-authz tmeta))
+                    (let [adapter-key (:adapter field-def)
+                          parent-key-field (when (= :child adapter-kind)
+                                             (adapter/field-parent-key
+                                               (adapter/get-adapter schema adapter-key) field-info))
                           step-ctx (cond-> {:step/id step-id
                                             :step/level level
                                             :step/depends-on deps
                                             :kind adapter-kind
-                                            :table table
-                                            :pk pk
-                                            :pk-type pk-type
-                                            :columns columns
-                                            :col-types col-types
-                                            :row-authz row-authz
+                                            :parent-type parent-type
+                                            :field field-name
+                                            :field-def field-def
+                                            :parent-type-def parent-type-def
+                                            :target-type-def target-type-def
+                                            :selection sub-shape-fields
                                             :ctx ctx
                                             :policies (:policies schema)
-                                            :filters-spec (:pg/filters fmeta)
-                                            :sorts-spec (:pg/sorts fmeta)
                                             :args args
                                             :field-max (or (:max field-def) (:default-list-max schema) 100)
                                             :cardinality (if list? :many :one)}
                                      (= :child adapter-kind)
-                                     (assoc :fk (:pg/fk fmeta)
-                                            :join (:pg/join fmeta)
-                                            :parent-key-field parent-key-field
-                                            :parent-key-type parent-key-type))
-                          adapter-step (adapter/invoke-plan-step schema (:adapter field-def) step-ctx)]
-                      (merge {:step/parent-type parent-type
-                              :step/field field-name
-                              :step/response-key response-key
-                              :step/args args
-                              :step/path field-path}
+                                     (assoc :parent-key-field parent-key-field))
+                          adapter-step (adapter/invoke-plan-step schema adapter-key step-ctx)]
+                      (merge (cond-> {:step/parent-type parent-type
+                                      :step/field field-name
+                                      :step/response-key response-key
+                                      :step/args args
+                                      :step/path field-path
+                                      :step/adapter adapter-key
+                                      :step/batch? (= :child adapter-kind)}
+                               (= :child adapter-kind)
+                               (assoc :step/batch-parent-key parent-key-field))
                              adapter-step))
 
                     (contains? #{:__schema :__type} field-name)
@@ -624,7 +587,11 @@
               (vswap! steps assoc step-placeholder-idx step-map)))
 
           ;; Build shape field & cost node
-          (let [static-auth (cond
+          (let [factor (if (.startsWith ^String (name parent-type) "__")
+                         (max (long (effective-list-max schema field-def args))
+                              (long @(:introspection-list-max pstate)))
+                         (effective-list-max schema field-def args))
+                static-auth (cond
                               (not static-denied?) :allow
                               (= :mask on-deny) :mask
                               :else :deny)
@@ -642,11 +609,14 @@
                              (seq type-conditions) (assoc :type-conditions type-conditions)
                              (some? step-id) (assoc :step/id step-id)
                              (:meta-field? field-def) (assoc :meta-field? true)
+                             list? (assoc :list-max factor)
                              (seq sub-shape-fields) (assoc :children sub-shape-fields))
-                factor (effective-list-max schema field-def args)
-                cost-node {:self-cost 1
-                           :max-factor factor
-                           :children (if sub-plan (:cost-children sub-plan) [])}]
+                child-costs (if sub-plan
+                              (into (:cost-children sub-plan)
+                                    (map (fn [_] {:self-cost 1 :max-factor 1 :children []}))
+                                    injected-keys)
+                              [])
+                cost-node (cost-node-for field-type factor child-costs)]
             (vswap! results conj shape-node)
             (vswap! cost-children conj cost-node)))))
 
@@ -719,17 +689,15 @@
                         (throw (ex-info (str "Unsupported operation type: " (name op-type))
                                         {:grafir/error-kind :validation
                                          :grafir/public? true})))
-         cschema (normalize-schema-for-coerce compiled-schema)
-         coerced-vars (coerce/coerce-variable-values cschema (:variable-definitions op) variables)
+         coerced-vars (coerce/coerce-variable-values compiled-schema (:variable-definitions op) variables)
          all-types (introspection/all-types compiled-schema)
          fragments (into {}
                          (keep (fn [d]
                                  (when (= :fragment-definition (:kind d))
                                    [(:name d) d])))
                          (:definitions doc))
-         root-sels (collect-selections cschema all-types fragments root-type-kw (:selection-set op) coerced-vars eff-deadline)
+         root-sels (collect-selections compiled-schema all-types fragments root-type-kw (:selection-set op) coerced-vars eff-deadline)
          pstate {:schema compiled-schema
-                 :coerce-schema cschema
                  :all-types all-types
                  :fragments fragments
                  :ctx (or ctx {})
@@ -739,6 +707,8 @@
                  :steps (volatile! [])
                  :auth-predicates (volatile! [])
                  :root-denied? (volatile! false)
+                 :root-partial? (volatile! false)
+                 :introspection-list-max (delay (introspection-list-max compiled-schema all-types))
                  :next-step-id (volatile! 0)}
          planned (plan-selection-set pstate root-type-kw root-sels 0 nil [])
          cost-tree {:self-cost 1
@@ -758,16 +728,28 @@
            final-steps (if denied?
                          []
                          (vec (remove nil? @(:steps pstate))))]
-       {:plan/version 1
-        :plan/operation {:type op-type
-                         :name (:name op)}
-        :plan/cost-bound bound
-        :plan/depth (:max-depth planned)
-        :plan/auth {:status (if denied? :denied :allowed)
-                    :predicates @(:auth-predicates pstate)}
-        :plan/steps final-steps
-        :plan/shape {:root root-type-kw
-                     :fields (:shape-fields planned)}}))))
+       (with-meta
+         {:plan/version 1
+          :plan/operation {:type op-type
+                           :name (:name op)}
+          :plan/cost-bound bound
+          :plan/depth (:max-depth planned)
+          :plan/auth {:status (cond
+                                denied? :denied
+                                @(:root-partial? pstate) :partial
+                                :else :allowed)
+                      :predicates @(:auth-predicates pstate)}
+          :plan/steps final-steps
+          :plan/shape {:root root-type-kw
+                       :fields (:shape-fields planned)}}
+         {:grafir/ctx (or ctx {})
+          :grafir/source (if trusted?
+                           query-or-ast
+                           {:trusted/id :prevalidated :ast doc})
+          :grafir/plan-opts {:variables variables
+                             :operation-name operation-name
+                             :limits limits
+                             :max-cost max-cost}})))))
 
 
 ;; ---------------------------------------------------------------------------

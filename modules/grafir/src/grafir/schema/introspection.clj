@@ -379,6 +379,8 @@
   [types-map tdef {:keys [include-deprecated?] :or {include-deprecated? false} :as opts}]
   (when (contains? #{:object :interface} (:kind tdef))
     (->> (vals (:fields tdef))
+         (filter #(and (not (:internal? %))
+                       (not (false? (:exposed? %)))))
          (filter #(or include-deprecated? (not (:deprecated? %))))
          (sort-by (comp name :name))
          (mapv #(build-field types-map % opts)))))
