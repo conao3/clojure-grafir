@@ -14,9 +14,15 @@ its selection set. `auth[i]` is the authorization decision for node `i` (a missi
 - a `null` Non-Null child makes its parent `null` (bubbling), up to `dataNull` at the root.
 
 Child edges are followed only towards larger indices (`i < c`), as in a pre-order layout, so that a
-fuel of `raw.size` always suffices and the traversal is exact. `nullAt` computes whether a node's
-value ends up `null`, from its subtree only. `walk` traverses from the root, marking the nodes that
-appear in the response and collecting the errors.
+fuel of `raw.size` always suffices and the traversal is exact.
+
+The specification `shapeSpec` is built from `nullAt`, which computes whether a node's value ends up
+`null` from its subtree only, `walk`, which traverses from the root, marking the nodes that appear in
+the response and collecting the errors, and `mkNode`. These are `noncomputable`, so no code is
+generated for them. `shape` computes the same result in time linear in the nodes and edges:
+`nullTable` fills the `null` values in one pass from the largest index down (every child is filled
+before its parent), `walkAcc` marks the visible nodes in an `Array Bool` and appends the errors to an
+accumulator, and `mkNodeFast` reads both tables. `shape_eq` proves `shape = shapeSpec`.
 -/
 
 namespace Grafir.Shaper
@@ -72,8 +78,9 @@ def specAt (specs : Array FieldSpec) (raw : Array RawNode) (i : Nat) : FieldSpec
 def authAt (auth : Array AuthDecision) (i : Nat) : AuthDecision :=
   auth.getD i .denyError
 
-/-- Whether the value of node `i` ends up `null`, with `fuel` levels left. -/
-def nullAt (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) :
+/-- Whether the value of node `i` ends up `null`, with `fuel` levels left (specification of
+`nullTable`). -/
+noncomputable def nullAt (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) :
     Nat → Nat → Bool
   | 0, _ => true
   | fuel + 1, i =>
@@ -88,8 +95,8 @@ def nullAt (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDec
       | .denyError => true
 
 /-- Traverse from node `i` at `path`: the nodes that appear in the response (when `vis`) and the
-errors. `n` is the fuel of `nullAt`. -/
-def walk (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (n : Nat) :
+errors. `n` is the fuel of `nullAt` (specification of `walkAcc`). -/
+noncomputable def walk (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (n : Nat) :
     Nat → Nat → Bool → Array String → List Nat × List ShapeError
   | 0, _, _, _ => ([], [])
   | fuel + 1, i, vis, path =>
@@ -110,8 +117,9 @@ def walk (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecis
             walk specs raw auth n fuel c kidVis (path.push (specAt specs raw c).name)
           (mark ++ ws.flatMap Prod.fst, ws.flatMap Prod.snd)
 
-/-- The shaped node `k`, given the nodes `marks` that appear in the response. -/
-def mkNode (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
+/-- The shaped node `k`, given the nodes `marks` that appear in the response (specification of
+`mkNodeFast`). -/
+noncomputable def mkNode (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
     (marks : List Nat) (k : Nat) : ShapedNode :=
   match raw[k]? with
   | none => ⟨0, 0, true, false, #[]⟩
@@ -123,13 +131,88 @@ def mkNode (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDec
       visible := marks.contains k
       children := if isNull then #[] else r.children.filter fun c => decide (k < c) && marks.contains c }
 
-/-- Shape the raw result from `root`. -/
-def shape (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
-    ShapeResult :=
+/-- The specification of `shape`, built from `nullAt`, `walk` and `mkNode`. -/
+noncomputable def shapeSpec (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
+    (root : Nat) : ShapeResult :=
   let w := walk specs raw auth raw.size raw.size root true #[]
   { dataNull := !(w.1.contains root) || nullAt specs raw auth raw.size root
     nodes := Array.ofFn fun (k : Fin raw.size) => mkNode specs raw auth w.1 k
     errors := w.2.toArray }
+
+/-- Whether node `i` ends up `null`, reading the results of its children from `tbl`. -/
+def nullStep (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
+    (tbl : Array Bool) (i : Nat) : Bool :=
+  match raw[i]? with
+  | none => true
+  | some r =>
+    match authAt auth i with
+    | .allow => r.isNull || r.children.any fun c =>
+        decide (i < c) && !(specAt specs raw c).isInternal && (specAt specs raw c).isNonNull &&
+          tbl.getD c true
+    | .silentMask => true
+    | .denyError => true
+
+/-- Fill the entries `k - 1`, ..., `0` of `tbl` with `nullStep`, from the largest index down, so
+that every child (with a larger index) is filled before its parent. -/
+def fillNull (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) :
+    Nat → Array Bool → Array Bool
+  | 0, tbl => tbl
+  | k + 1, tbl => fillNull specs raw auth k (tbl.setIfInBounds k (nullStep specs raw auth tbl k))
+
+/-- Entry `i` is whether the value of node `i` ends up `null` (`nullAt` with full fuel). -/
+def nullTable (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) :
+    Array Bool :=
+  fillNull specs raw auth raw.size (Array.replicate raw.size true)
+
+/-- `walk` with accumulators: marks the visible nodes in `acc.1` and appends the errors to `acc.2`,
+reading the `null` values from `tbl`. -/
+def walkAcc (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
+    (tbl : Array Bool) :
+    Nat → Nat → Bool → Array String → Array Bool × Array ShapeError →
+      Array Bool × Array ShapeError
+  | 0, _, _, _, acc => acc
+  | fuel + 1, i, vis, path, acc =>
+    match raw[i]? with
+    | none => acc
+    | some r =>
+      let sp := specAt specs raw i
+      if sp.isInternal then acc else
+      let ms := if vis then acc.1.setIfInBounds i true else acc.1
+      match authAt auth i with
+      | .silentMask => (ms, acc.2)
+      | .denyError => (ms, acc.2.push ⟨i, path⟩)
+      | .allow =>
+        if r.isNull then (ms, if sp.isNonNull then acc.2.push ⟨i, path⟩ else acc.2)
+        else
+          let kidVis := vis && !tbl.getD i true
+          (r.children.filter fun c => decide (i < c)).foldl
+            (fun a c => walkAcc specs raw auth tbl fuel c kidVis (path.push (specAt specs raw c).name) a)
+            (ms, acc.2)
+
+/-- The shaped node `k`, given the `null` table `tbl` and the visible nodes `marks`. -/
+def mkNodeFast (raw : Array RawNode) (tbl marks : Array Bool) (k : Nat) : ShapedNode :=
+  match raw[k]? with
+  | none => ⟨0, 0, true, false, #[]⟩
+  | some r =>
+    let isNull := tbl.getD k true
+    { specIdx := r.specIdx
+      valTag := if isNull then 0 else r.valTag
+      isNull := isNull
+      visible := marks.getD k false
+      children := if isNull then #[] else r.children.filter fun c => decide (k < c) && marks.getD c false }
+
+/-- Shape the raw result from `root`, in time linear in the nodes and edges. -/
+def shape (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
+    ShapeResult :=
+  let tbl := nullTable specs raw auth
+  let w := walkAcc specs raw auth tbl raw.size root true #[] (Array.replicate raw.size false, #[])
+  { dataNull := !(w.1.getD root false) || tbl.getD root true
+    nodes := Array.ofFn fun (k : Fin raw.size) => mkNodeFast raw tbl w.1 k
+    errors := w.2 }
+
+/-- Mark the nodes of `l` in `m` (the marks of `walkAcc` in terms of `walk`). -/
+noncomputable def markAll (m : Array Bool) (l : List Nat) : Array Bool :=
+  l.foldl (fun a k => a.setIfInBounds k true) m
 
 /-- The shaped node `k` of a result. -/
 def ShapeResult.node (res : ShapeResult) (k : Nat) : ShapedNode :=
@@ -172,15 +255,15 @@ theorem any_false_mono {a : Array Nat} {p q : Nat → Bool}
     rw [any_false_of_mem hp hc] at this
     exact absurd this (by simp)
 
-theorem shape_nodes_size (specs : Array FieldSpec) (raw : Array RawNode)
-    (auth : Array AuthDecision) (root : Nat) : (shape specs raw auth root).nodes.size = raw.size := by
-  simp [shape]
+theorem shapeSpec_nodes_size (specs : Array FieldSpec) (raw : Array RawNode)
+    (auth : Array AuthDecision) (root : Nat) : (shapeSpec specs raw auth root).nodes.size = raw.size := by
+  simp [shapeSpec]
 
-theorem node_shape (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
+theorem node_shapeSpec (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
     (root k : Nat) (hk : k < raw.size) :
-    (shape specs raw auth root).node k =
+    (shapeSpec specs raw auth root).node k =
       mkNode specs raw auth (walk specs raw auth raw.size raw.size root true #[]).1 k := by
-  simp [shape, ShapeResult.node, Array.getD_eq_getD_getElem?, hk]
+  simp [shapeSpec, ShapeResult.node, Array.getD_eq_getD_getElem?, hk]
 
 theorem nullAt_succ (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
     (fuel i : Nat) : nullAt specs raw auth (fuel + 1) i =
@@ -597,15 +680,15 @@ end NonInterference
 
 /-- Non-interference: overwriting the raw value of a masked or denied node never changes the
 shaped result. -/
-theorem shape_non_interference (specs : Array FieldSpec) (raw : Array RawNode)
+theorem shapeSpec_non_interference (specs : Array FieldSpec) (raw : Array RawNode)
     (auth : Array AuthDecision) (root j t : Nat) (b : Bool)
     (h : authAt auth j = .silentMask ∨ authAt auth j = .denyError) :
-    shape specs (setValue raw j t b) auth root = shape specs raw auth root := by
+    shapeSpec specs (setValue raw j t b) auth root = shapeSpec specs raw auth root := by
   have hj : authAt auth j ≠ .allow := by rcases h with h | h <;> simp [h]
   have hs := size_setValue raw j t b
   have hw := walk_setValue specs raw t b hj
   have hn := nullAt_setValue specs raw t b hj
-  simp only [shape, hs, hw, hn, ShapeResult.mk.injEq, true_and, and_true]
+  simp only [shapeSpec, hs, hw, hn, ShapeResult.mk.injEq, true_and, and_true]
   apply Array.ext
   · simp [hs]
   · intro k h1 h2
@@ -622,13 +705,13 @@ theorem shape_non_interference (specs : Array FieldSpec) (raw : Array RawNode)
 /-! ## Pruning, Non-Null and error properties -/
 
 /-- Internal fields are never visible. -/
-theorem shape_internal_pruned (specs : Array FieldSpec) (raw : Array RawNode)
+theorem shapeSpec_internal_pruned (specs : Array FieldSpec) (raw : Array RawNode)
     (auth : Array AuthDecision) (root : Nat) :
     ∀ k ∈ List.range raw.size, (specAt specs raw k).isInternal = true →
-      ((shape specs raw auth root).node k).visible = false := by
+      ((shapeSpec specs raw auth root).node k).visible = false := by
   intro k hk hi
   rw [List.mem_range] at hk
-  rw [node_shape _ _ _ _ _ hk]
+  rw [node_shapeSpec _ _ _ _ _ hk]
   cases hr : raw[k]? with
   | none => simp [mkNode, hr]
   | some r =>
@@ -641,17 +724,17 @@ theorem shape_internal_pruned (specs : Array FieldSpec) (raw : Array RawNode)
 
 /-- The Non-Null invariant: a visible non-null node lists only visible children, and none of its
 Non-Null children is `null`. -/
-theorem shape_non_null_invariant (specs : Array FieldSpec) (raw : Array RawNode)
+theorem shapeSpec_non_null_invariant (specs : Array FieldSpec) (raw : Array RawNode)
     (auth : Array AuthDecision) (root : Nat) :
-    ∀ k ∈ List.range raw.size, ((shape specs raw auth root).node k).visible = true →
-      ((shape specs raw auth root).node k).isNull = false →
-      ∀ c ∈ ((shape specs raw auth root).node k).children.toList,
-        ((shape specs raw auth root).node c).visible = true ∧
+    ∀ k ∈ List.range raw.size, ((shapeSpec specs raw auth root).node k).visible = true →
+      ((shapeSpec specs raw auth root).node k).isNull = false →
+      ∀ c ∈ ((shapeSpec specs raw auth root).node k).children.toList,
+        ((shapeSpec specs raw auth root).node c).visible = true ∧
         ((specAt specs raw c).isNonNull = true →
-          ((shape specs raw auth root).node c).isNull = false) := by
+          ((shapeSpec specs raw auth root).node c).isNull = false) := by
   intro k hk hv hnull c hc
   rw [List.mem_range] at hk
-  rw [node_shape _ _ _ _ _ hk] at hv hnull hc
+  rw [node_shapeSpec _ _ _ _ _ hk] at hv hnull hc
   cases hr : raw[k]? with
   | none => simp [mkNode, hr] at hv
   | some r =>
@@ -660,7 +743,7 @@ theorem shape_non_null_invariant (specs : Array FieldSpec) (raw : Array RawNode)
       Bool.and_eq_true, decide_eq_true_eq, List.contains_iff_mem] at hc
     obtain ⟨hcr, hkc, hcm⟩ := hc
     have ⟨hclt, hcint⟩ := walk_marks _ _ _ _ _ _ _ _ c hcm
-    rw [node_shape _ _ _ _ _ hclt]
+    rw [node_shapeSpec _ _ _ _ _ hclt]
     obtain ⟨m, hm⟩ : ∃ m, raw.size = m + 1 := ⟨raw.size - 1, by omega⟩
     cases hcr' : raw[c]? with
     | none => exact absurd hcr' (by simp [hclt])
@@ -682,16 +765,16 @@ theorem shape_non_null_invariant (specs : Array FieldSpec) (raw : Array RawNode)
         | true => simp [hkc, hcint, hnn, hz] at this
 
 /-- Bubbling: a Non-Null child whose value is `null` makes its parent `null`. -/
-theorem shape_bubbling (specs : Array FieldSpec) (raw : Array RawNode)
+theorem shapeSpec_bubbling (specs : Array FieldSpec) (raw : Array RawNode)
     (auth : Array AuthDecision) (root : Nat) :
     ∀ k ∈ List.range raw.size, ∀ c ∈ (raw.getD k default).children.toList,
       k < c → c < raw.size → (specAt specs raw c).isInternal = false →
-      (specAt specs raw c).isNonNull = true → ((shape specs raw auth root).node c).isNull = true →
-      ((shape specs raw auth root).node k).isNull = true := by
+      (specAt specs raw c).isNonNull = true → ((shapeSpec specs raw auth root).node c).isNull = true →
+      ((shapeSpec specs raw auth root).node k).isNull = true := by
   intro k hk c hc hkc hclt hci hcn hcnull
   rw [List.mem_range] at hk
-  rw [node_shape _ _ _ _ _ hk]
-  rw [node_shape _ _ _ _ _ hclt] at hcnull
+  rw [node_shapeSpec _ _ _ _ _ hk]
+  rw [node_shapeSpec _ _ _ _ _ hclt] at hcnull
   obtain ⟨m, hm⟩ : ∃ m, raw.size = m + 1 := ⟨raw.size - 1, by omega⟩
   have hr : raw[k]? = some raw[k] := Array.getElem?_eq_getElem hk
   have hcr : raw[c]? = some raw[c] := Array.getElem?_eq_getElem hclt
@@ -710,15 +793,15 @@ theorem shape_bubbling (specs : Array FieldSpec) (raw : Array RawNode)
 
 /-- Error recording: every error belongs to a non-internal node that is denied, or allowed with a
 `null` raw value in a Non-Null field. -/
-theorem shape_error_recording (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
-    (shape specs raw auth root).errors.all (fun e =>
+theorem shapeSpec_error_recording (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
+    (shapeSpec specs raw auth root).errors.all (fun e =>
       !(specAt specs raw e.nodeIdx).isInternal &&
         (decide (authAt auth e.nodeIdx = .denyError) ||
           (decide (authAt auth e.nodeIdx = .allow) && (raw.getD e.nodeIdx default).isNull &&
             (specAt specs raw e.nodeIdx).isNonNull))) = true := by
   rw [Array.all_eq_true']
   intro e he
-  simp only [shape, List.mem_toArray] at he
+  simp only [shapeSpec, List.mem_toArray] at he
   obtain ⟨hi, hrec⟩ := walk_errors _ _ _ _ _ _ _ _ e he
   rcases hrec with h | ⟨h1, h2, h3⟩
   · simp [hi, h]
@@ -726,12 +809,12 @@ theorem shape_error_recording (specs : Array FieldSpec) (raw : Array RawNode) (a
     simp [hi, h1, h2, h3]
 
 /-- A masked node emits no error. -/
-theorem shape_silentMask_no_error (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root j : Nat)
+theorem shapeSpec_silentMask_no_error (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root j : Nat)
     (h : authAt auth j = .silentMask) :
-    (shape specs raw auth root).errors.all (fun e => decide (e.nodeIdx ≠ j)) = true := by
+    (shapeSpec specs raw auth root).errors.all (fun e => decide (e.nodeIdx ≠ j)) = true := by
   rw [Array.all_eq_true']
   intro e he
-  simp only [shape, List.mem_toArray] at he
+  simp only [shapeSpec, List.mem_toArray] at he
   have := (walk_errors _ _ _ _ _ _ _ _ e he).2
   simp only [decide_eq_true_eq]
   intro hej
@@ -739,49 +822,49 @@ theorem shape_silentMask_no_error (specs : Array FieldSpec) (raw : Array RawNode
   rcases this with h' | ⟨h', _⟩ <;> cases h'
 
 /-- A visible denied node records an error. -/
-theorem shape_denyError_records_error (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
+theorem shapeSpec_denyError_records_error (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
     ∀ k ∈ List.range raw.size, authAt auth k = .denyError →
-      ((shape specs raw auth root).node k).visible = true →
-      ∃ e, e ∈ (shape specs raw auth root).errors.toList ∧ e.nodeIdx = k := by
+      ((shapeSpec specs raw auth root).node k).visible = true →
+      ∃ e, e ∈ (shapeSpec specs raw auth root).errors.toList ∧ e.nodeIdx = k := by
   intro k hk ha hv
   rw [List.mem_range] at hk
-  rw [node_shape _ _ _ _ _ hk] at hv
+  rw [node_shapeSpec _ _ _ _ _ hk] at hv
   cases hr : raw[k]? with
   | none => simp [mkNode, hr] at hv
   | some r =>
     simp only [mkNode, hr, List.contains_iff_mem] at hv
     obtain ⟨e, he, hek⟩ := walk_records _ _ _ _ _ _ _ _ k hv (Or.inl ha)
-    exact ⟨e, by simpa [shape] using he, hek⟩
+    exact ⟨e, by simpa [shapeSpec] using he, hek⟩
 
 /-- A visible allowed `null` in a Non-Null field records an error. -/
-theorem shape_non_null_records_error (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
+theorem shapeSpec_non_null_records_error (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
     ∀ k ∈ List.range raw.size, authAt auth k = .allow → (raw.getD k default).isNull = true →
       (specAt specs raw k).isNonNull = true →
-      ((shape specs raw auth root).node k).visible = true →
-      ∃ e, e ∈ (shape specs raw auth root).errors.toList ∧ e.nodeIdx = k := by
+      ((shapeSpec specs raw auth root).node k).visible = true →
+      ∃ e, e ∈ (shapeSpec specs raw auth root).errors.toList ∧ e.nodeIdx = k := by
   intro k hk ha hn hnn hv
   rw [List.mem_range] at hk
-  rw [node_shape _ _ _ _ _ hk] at hv
+  rw [node_shapeSpec _ _ _ _ _ hk] at hv
   cases hr : raw[k]? with
   | none => simp [mkNode, hr] at hv
   | some r =>
     simp only [mkNode, hr, List.contains_iff_mem] at hv
     obtain ⟨e, he, hek⟩ := walk_records _ _ _ _ _ _ _ _ k hv (Or.inr ⟨ha, hn, hnn⟩)
-    exact ⟨e, by simpa [shape] using he, hek⟩
+    exact ⟨e, by simpa [shapeSpec] using he, hek⟩
 
 /-- The `null` values: a node is `null` exactly when it is not allowed, its raw value is `null`,
 or a non-internal Non-Null child is `null` (bubbling). -/
-theorem shape_null_iff (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
-    ∀ k ∈ List.range raw.size, ((shape specs raw auth root).node k).isNull =
+theorem shapeSpec_null_iff (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
+    ∀ k ∈ List.range raw.size, ((shapeSpec specs raw auth root).node k).isNull =
       (decide (authAt auth k ≠ .allow) || (raw.getD k default).isNull ||
         (raw.getD k default).children.any fun c =>
           decide (k < c) && !(specAt specs raw c).isInternal && (specAt specs raw c).isNonNull &&
-            ((shape specs raw auth root).node c).isNull) := by
+            ((shapeSpec specs raw auth root).node c).isNull) := by
   intro k hk
   rw [List.mem_range] at hk
   obtain ⟨m, hm⟩ : ∃ m, raw.size = m + 1 := ⟨raw.size - 1, by omega⟩
   have hr : raw[k]? = some raw[k] := Array.getElem?_eq_getElem hk
-  rw [node_shape _ _ _ _ _ hk, getD_of_some hr]
+  rw [node_shapeSpec _ _ _ _ _ hk, getD_of_some hr]
   simp only [mkNode, hr]
   have e : nullAt specs raw auth raw.size k = nullAt specs raw auth (m + 1) k := by rw [hm]
   rw [e, nullAt_succ]
@@ -796,7 +879,7 @@ theorem shape_null_iff (specs : Array FieldSpec) (raw : Array RawNode) (auth : A
     intro c _
     by_cases hkc : k < c
     · by_cases hcn : c < raw.size
-      · rw [node_shape _ _ _ _ _ hcn]
+      · rw [node_shapeSpec _ _ _ _ _ hcn]
         have hcr : raw[c]? = some raw[c] := Array.getElem?_eq_getElem hcn
         simp only [mkNode, hcr]
         have e2 : nullAt specs raw auth raw.size c = nullAt specs raw auth (m + 1) c := by rw [hm]
@@ -806,18 +889,18 @@ theorem shape_null_iff (specs : Array FieldSpec) (raw : Array RawNode) (auth : A
 
 /-- The visible nodes: a non-internal node is visible exactly when it is the root, or a child of a
 visible non-null node with a smaller index. -/
-theorem shape_visible_iff (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
-    ∀ k ∈ List.range raw.size, ((shape specs raw auth root).node k).visible =
+theorem shapeSpec_visible_iff (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
+    ∀ k ∈ List.range raw.size, ((shapeSpec specs raw auth root).node k).visible =
       (!(specAt specs raw k).isInternal &&
         (decide (k = root) || (List.range k).any fun p =>
           (raw.getD p default).children.contains k &&
-            ((shape specs raw auth root).node p).visible &&
-            !((shape specs raw auth root).node p).isNull)) := by
+            ((shapeSpec specs raw auth root).node p).visible &&
+            !((shapeSpec specs raw auth root).node p).isNull)) := by
   intro k hk
   rw [List.mem_range] at hk
   have hr : raw[k]? = some raw[k] := Array.getElem?_eq_getElem hk
   obtain ⟨m, hm⟩ : ∃ m, raw.size = m + 1 := ⟨raw.size - 1, by omega⟩
-  rw [node_shape _ _ _ _ _ hk]
+  rw [node_shapeSpec _ _ _ _ _ hk]
   simp only [mkNode, hr]
   apply Bool.eq_iff_iff.2
   simp only [List.contains_iff_mem, Bool.and_eq_true, Bool.not_eq_true', Bool.or_eq_true,
@@ -830,7 +913,7 @@ theorem shape_visible_iff (specs : Array FieldSpec) (raw : Array RawNode) (auth 
     · right
       have hpl := (walk_marks _ _ _ _ _ _ _ _ p hp).1
       refine ⟨p, hpk, ?_⟩
-      rw [node_shape _ _ _ _ _ hpl]
+      rw [node_shapeSpec _ _ _ _ _ hpl]
       simp only [mkNode, Array.getElem?_eq_getElem hpl]
       simp only [Array.getD_eq_getD_getElem?] at hkp
       simp [hpn]
@@ -842,7 +925,7 @@ theorem shape_visible_iff (specs : Array FieldSpec) (raw : Array RawNode) (auth 
       rw [e]
       exact walk_self_marked _ _ _ _ _ _ _ hr hki
     · have hpl : p < raw.size := by omega
-      rw [node_shape _ _ _ _ _ hpl] at h
+      rw [node_shapeSpec _ _ _ _ _ hpl] at h
       simp only [mkNode, Array.getElem?_eq_getElem hpl, Array.contains_iff_mem,
         List.contains_iff_mem] at h
       obtain ⟨⟨hkp, hpm⟩, hpn⟩ := h
@@ -851,41 +934,41 @@ theorem shape_visible_iff (specs : Array FieldSpec) (raw : Array RawNode) (auth 
 
 /-- The children of a shaped node: the visible children with a larger index, or none when the node
 is `null`. -/
-theorem shape_children (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
+theorem shapeSpec_children (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
     (root : Nat) :
-    ∀ k ∈ List.range raw.size, ((shape specs raw auth root).node k).children =
-      if ((shape specs raw auth root).node k).isNull then #[]
+    ∀ k ∈ List.range raw.size, ((shapeSpec specs raw auth root).node k).children =
+      if ((shapeSpec specs raw auth root).node k).isNull then #[]
       else (raw.getD k default).children.filter fun c =>
-        decide (k < c) && ((shape specs raw auth root).node c).visible := by
+        decide (k < c) && ((shapeSpec specs raw auth root).node c).visible := by
   intro k hk
   rw [List.mem_range] at hk
   have hr : raw[k]? = some raw[k] := Array.getElem?_eq_getElem hk
-  rw [node_shape _ _ _ _ _ hk, getD_of_some hr]
+  rw [node_shapeSpec _ _ _ _ _ hk, getD_of_some hr]
   simp only [mkNode, hr]
   split
   · rfl
   · congr 1
     funext c
     by_cases hc : c < raw.size
-    · rw [node_shape _ _ _ _ _ hc]
+    · rw [node_shapeSpec _ _ _ _ _ hc]
       simp [mkNode, Array.getElem?_eq_getElem hc]
     · have : c ∉ (walk specs raw auth raw.size raw.size root true #[]).1 :=
         fun h => hc (walk_marks _ _ _ _ _ _ _ _ c h).1
-      simp only [ShapeResult.node, shape, Array.getD_eq_getD_getElem?, Array.getElem?_ofFn, hc,
+      simp only [ShapeResult.node, shapeSpec, Array.getD_eq_getD_getElem?, Array.getElem?_ofFn, hc,
         dite_false, Option.getD_none]
       simp [this]
       intro _
       rfl
 
 /-- A `null` value carries no raw value. -/
-theorem shape_null_valTag (specs : Array FieldSpec) (raw : Array RawNode)
+theorem shapeSpec_null_valTag (specs : Array FieldSpec) (raw : Array RawNode)
     (auth : Array AuthDecision) (root : Nat) :
-    ∀ k ∈ List.range raw.size, ((shape specs raw auth root).node k).isNull = true →
-      ((shape specs raw auth root).node k).valTag = 0 ∧
-        ((shape specs raw auth root).node k).children = #[] := by
+    ∀ k ∈ List.range raw.size, ((shapeSpec specs raw auth root).node k).isNull = true →
+      ((shapeSpec specs raw auth root).node k).valTag = 0 ∧
+        ((shapeSpec specs raw auth root).node k).children = #[] := by
   intro k hk h
   rw [List.mem_range] at hk
-  rw [node_shape _ _ _ _ _ hk] at h ⊢
+  rw [node_shapeSpec _ _ _ _ _ hk] at h ⊢
   cases hr : raw[k]? with
   | none => simp [mkNode, hr]
   | some r =>
@@ -893,39 +976,39 @@ theorem shape_null_valTag (specs : Array FieldSpec) (raw : Array RawNode)
     simp [h]
 
 /-- An allowed non-null node keeps its raw value. -/
-theorem shape_allow_value (specs : Array FieldSpec) (raw : Array RawNode)
+theorem shapeSpec_allow_value (specs : Array FieldSpec) (raw : Array RawNode)
     (auth : Array AuthDecision) (root : Nat) :
-    ∀ k ∈ List.range raw.size, ((shape specs raw auth root).node k).isNull = false →
-      ((shape specs raw auth root).node k).valTag = (raw.getD k default).valTag ∧
-        ((shape specs raw auth root).node k).specIdx = (raw.getD k default).specIdx := by
+    ∀ k ∈ List.range raw.size, ((shapeSpec specs raw auth root).node k).isNull = false →
+      ((shapeSpec specs raw auth root).node k).valTag = (raw.getD k default).valTag ∧
+        ((shapeSpec specs raw auth root).node k).specIdx = (raw.getD k default).specIdx := by
   intro k hk h
   rw [List.mem_range] at hk
-  rw [node_shape _ _ _ _ _ hk] at h ⊢
+  rw [node_shapeSpec _ _ _ _ _ hk] at h ⊢
   have hr : raw[k]? = some raw[k] := Array.getElem?_eq_getElem hk
   simp only [mkNode, hr] at h ⊢
   simp [h, Array.getD_eq_getD_getElem?, hr]
 
 /-- `data` is `null` exactly when the root is hidden or `null`. -/
-theorem shape_dataNull (specs : Array FieldSpec) (raw : Array RawNode)
+theorem shapeSpec_dataNull (specs : Array FieldSpec) (raw : Array RawNode)
     (auth : Array AuthDecision) (root : Nat) :
-    (shape specs raw auth root).dataNull =
-      (!((shape specs raw auth root).node root).visible ||
-        ((shape specs raw auth root).node root).isNull) := by
+    (shapeSpec specs raw auth root).dataNull =
+      (!((shapeSpec specs raw auth root).node root).visible ||
+        ((shapeSpec specs raw auth root).node root).isNull) := by
   by_cases hk : root < raw.size
-  · rw [node_shape _ _ _ _ _ hk]
+  · rw [node_shapeSpec _ _ _ _ _ hk]
     have hr : raw[root]? = some raw[root] := Array.getElem?_eq_getElem hk
-    simp [shape, mkNode, hr]
+    simp [shapeSpec, mkNode, hr]
   · have hn : ¬ root ∈ (walk specs raw auth raw.size raw.size root true #[]).1 :=
       fun hm => hk (walk_marks _ _ _ _ _ _ _ _ _ hm).1
-    simp [shape, ShapeResult.node, Array.getD_eq_getD_getElem?, hk, hn]
+    simp [shapeSpec, ShapeResult.node, Array.getD_eq_getD_getElem?, hk, hn]
     exact Or.inl rfl
 
 /-- A non-internal root is visible. -/
-theorem shape_root_visible (specs : Array FieldSpec) (raw : Array RawNode)
+theorem shapeSpec_root_visible (specs : Array FieldSpec) (raw : Array RawNode)
     (auth : Array AuthDecision) (root : Nat) (hk : root < raw.size)
     (hi : (specAt specs raw root).isInternal = false) :
-    ((shape specs raw auth root).node root).visible = true := by
-  rw [node_shape _ _ _ _ _ hk]
+    ((shapeSpec specs raw auth root).node root).visible = true := by
+  rw [node_shapeSpec _ _ _ _ _ hk]
   have hr : raw[root]? = some raw[root] := Array.getElem?_eq_getElem hk
   obtain ⟨m, hm⟩ : ∃ m, raw.size = m + 1 := ⟨raw.size - 1, by omega⟩
   simp only [mkNode, hr]
@@ -938,16 +1021,338 @@ theorem shape_root_visible (specs : Array FieldSpec) (raw : Array RawNode)
   | allow => by_cases hn : raw[root].isNull = true <;> simp [hn]
 
 /-- A denied non-internal root records an error at the empty path. -/
+theorem shapeSpec_root_denied (specs : Array FieldSpec) (raw : Array RawNode)
+    (auth : Array AuthDecision) (root : Nat) (hk : root < raw.size)
+    (hi : (specAt specs raw root).isInternal = false) (ha : authAt auth root = .denyError) :
+    (shapeSpec specs raw auth root).dataNull = true ∧
+      (shapeSpec specs raw auth root).errors = #[⟨root, #[]⟩] := by
+  have hr : raw[root]? = some raw[root] := Array.getElem?_eq_getElem hk
+  obtain ⟨m, hm⟩ : ∃ m, raw.size = m + 1 := ⟨raw.size - 1, by omega⟩
+  refine ⟨?_, ?_⟩
+  · simp [shapeSpec, nullAt_not_allow _ _ _ _ _ (by simp [ha] : authAt auth root ≠ .allow)]
+  · simp only [shapeSpec, hm, walk, hr, hi, ha]
+    simp
+
+/-! ## The linear-time `shape` equals `shapeSpec` -/
+
+theorem nullAt_of_ge (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
+    {j : Nat} (h : raw.size ≤ j) (f : Nat) : nullAt specs raw auth f j = true := by
+  cases f with
+  | zero => rfl
+  | succ f => simp [nullAt, Array.getElem?_eq_none h]
+
+theorem nullStep_eq (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
+    (tbl : Array Bool) (i : Nat) (hi : i < raw.size)
+    (h : ∀ c, i < c → tbl.getD c true = nullAt specs raw auth raw.size c) :
+    nullStep specs raw auth tbl i = nullAt specs raw auth raw.size i := by
+  obtain ⟨m, hm⟩ : ∃ m, raw.size = m + 1 := ⟨raw.size - 1, by omega⟩
+  have e : nullAt specs raw auth raw.size i = nullAt specs raw auth (m + 1) i := by rw [hm]
+  rw [e, nullAt_succ]
+  simp only [nullStep]
+  cases raw[i]? with
+  | none => rfl
+  | some r =>
+    simp only
+    cases authAt auth i with
+    | silentMask => rfl
+    | denyError => rfl
+    | allow =>
+      simp only
+      congr 1
+      apply any_congr_mem
+      intro c _
+      by_cases hic : i < c
+      · have e2 : nullAt specs raw auth raw.size c = nullAt specs raw auth (m + 1) c := by rw [hm]
+        rw [h c hic, e2, nullAt_fuel_succ _ _ _ m c (by omega)]
+      · simp [hic]
+
+theorem getD_setIfInBounds {α : Type} (a : Array α) (i j : Nat) (v d : α) :
+    (a.setIfInBounds i v).getD j d = if i = j ∧ i < a.size then v else a.getD j d := by
+  simp only [Array.getD_eq_getD_getElem?, Array.getElem?_setIfInBounds]
+  by_cases hij : i = j
+  · subst hij
+    by_cases hs : i < a.size <;> simp [hs]
+  · simp [hij]
+
+theorem fillNull_spec (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) :
+    ∀ k (tbl : Array Bool), k ≤ raw.size → tbl.size = raw.size →
+      (∀ j, k ≤ j → tbl.getD j true = nullAt specs raw auth raw.size j) →
+      ∀ j, (fillNull specs raw auth k tbl).getD j true = nullAt specs raw auth raw.size j := by
+  intro k
+  induction k with
+  | zero => intro tbl _ _ h j; exact h j (Nat.zero_le _)
+  | succ k ih =>
+    intro tbl hk hs h
+    apply ih _ (by omega) (by simp [hs])
+    intro j hj
+    rw [getD_setIfInBounds]
+    by_cases hkj : k = j
+    · subst hkj
+      have hc : k = k ∧ k < tbl.size := ⟨rfl, by omega⟩
+      simp only [hc]
+      exact nullStep_eq specs raw auth tbl k (by omega) fun c hc => h c (by omega)
+    · have hc : ¬(k = j ∧ k < tbl.size) := fun h' => hkj h'.1
+      simp only [hc, ↓reduceIte]
+      exact h j (by omega)
+
+theorem nullTable_spec (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
+    (j : Nat) : (nullTable specs raw auth).getD j true = nullAt specs raw auth raw.size j := by
+  apply fillNull_spec _ _ _ _ _ (Nat.le_refl _) (by simp)
+  intro j hj
+  rw [nullAt_of_ge _ _ _ hj]
+  simp only [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]
+  split <;> rfl
+
+theorem markAll_append (m : Array Bool) (l₁ l₂ : List Nat) :
+    markAll m (l₁ ++ l₂) = markAll (markAll m l₁) l₂ := by
+  simp [markAll, List.foldl_append]
+
+theorem foldl_walkAcc (g : Nat → Array Bool × Array ShapeError → Array Bool × Array ShapeError)
+    (W : Nat → List Nat × List ShapeError)
+    (hg : ∀ c m e, g c (m, e) = (markAll m (W c).1, e ++ (W c).2.toArray)) :
+    ∀ (L : List Nat) m e, L.foldl (fun a c => g c a) (m, e) =
+      (markAll m (L.flatMap fun c => (W c).1), e ++ (L.flatMap fun c => (W c).2).toArray) := by
+  intro L
+  induction L with
+  | nil => intro m e; simp [markAll]
+  | cons c L ih =>
+    intro m e
+    rw [List.foldl_cons, hg, ih]
+    simp only [List.flatMap_cons, markAll_append, ← List.append_toArray, Array.append_assoc]
+
+theorem walkAcc_eq (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
+    (tbl : Array Bool) (n : Nat) (htbl : ∀ j, tbl.getD j true = nullAt specs raw auth n j)
+    (fuel : Nat) : ∀ i vis path m e, walkAcc specs raw auth tbl fuel i vis path (m, e) =
+      (markAll m (walk specs raw auth n fuel i vis path).1,
+        e ++ (walk specs raw auth n fuel i vis path).2.toArray) := by
+  induction fuel with
+  | zero => intro i vis path m e; simp [walkAcc, walk, markAll]
+  | succ fuel ih =>
+    intro i vis path m e
+    simp only [walkAcc, walk]
+    cases raw[i]? with
+    | none => simp [markAll]
+    | some r =>
+      simp only
+      by_cases hi : (specAt specs raw i).isInternal = true
+      · simp [hi, markAll]
+      · simp only [hi, Bool.false_eq_true, ↓reduceIte]
+        have hmark : (if vis then m.setIfInBounds i true else m) =
+            markAll m (if vis then [i] else []) := by
+          cases vis <;> simp [markAll]
+        cases authAt auth i with
+        | silentMask => simp [hmark]
+        | denyError => simp [hmark]
+        | allow =>
+          simp only
+          by_cases hn : r.isNull = true
+          · by_cases hnn : (specAt specs raw i).isNonNull = true <;> simp [hn, hnn, hmark]
+          · simp only [hn, Bool.false_eq_true, ↓reduceIte, htbl]
+            rw [← Array.foldl_toList, foldl_walkAcc _ _ (fun c m e => ih _ _ _ m e),
+              hmark, markAll_append]
+            simp [List.flatMap_map]
+
+theorem markAll_getD (k : Nat) :
+    ∀ (l : List Nat) (m : Array Bool), (∀ j ∈ l, j < m.size) →
+      (markAll m l).getD k false = (m.getD k false || l.contains k) := by
+  intro l
+  induction l with
+  | nil => intro m _; simp [markAll]
+  | cons j l ih =>
+    intro m h
+    have hj : j < m.size := h j (by simp)
+    have e : markAll m (j :: l) = markAll (m.setIfInBounds j true) l := rfl
+    rw [e, ih _ (fun c hc => by simpa using h c (by simp [hc])), getD_setIfInBounds]
+    by_cases hjk : j = k
+    · subst hjk; simp [hj]
+    · simp only [hjk, false_and, ↓reduceIte, List.contains_cons]
+      have : (k == j) = false := by simp; omega
+      simp [this]
+
+theorem mkNodeFast_eq (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
+    (tbl marks : Array Bool) (l : List Nat)
+    (htbl : ∀ j, tbl.getD j true = nullAt specs raw auth raw.size j)
+    (hm : ∀ j, marks.getD j false = l.contains j) (k : Nat) :
+    mkNodeFast raw tbl marks k = mkNode specs raw auth l k := by
+  simp only [mkNodeFast, mkNode, htbl, hm]
+
+theorem shape_eq_shapeSpec (specs : Array FieldSpec) (raw : Array RawNode)
+    (auth : Array AuthDecision) (root : Nat) : shape specs raw auth root = shapeSpec specs raw auth root := by
+  have ht := nullTable_spec specs raw auth
+  have hw := walkAcc_eq specs raw auth _ _ ht raw.size root true #[]
+    (Array.replicate raw.size false) #[]
+  have hm : ∀ j, (markAll (Array.replicate raw.size false)
+      (walk specs raw auth raw.size raw.size root true #[]).1).getD j false =
+      (walk specs raw auth raw.size raw.size root true #[]).1.contains j := by
+    intro j
+    rw [markAll_getD _ _ _ (fun c hc => by simpa using (walk_marks _ _ _ _ _ _ _ _ c hc).1)]
+    simp only [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]
+    split <;> rfl
+  simp only [shape, shapeSpec, hw, ht, hm, Array.empty_append,
+    mkNodeFast_eq specs raw auth _ _ _ ht hm]
+
+theorem shape_eq : @shape = @shapeSpec := by
+  funext specs raw auth root
+  exact shape_eq_shapeSpec specs raw auth root
+
+/-! ## Properties of `shape` -/
+
+theorem shape_nodes_size (specs : Array FieldSpec) (raw : Array RawNode)
+    (auth : Array AuthDecision) (root : Nat) : (shape specs raw auth root).nodes.size = raw.size := by
+  rw [shape_eq]
+  apply shapeSpec_nodes_size <;> assumption
+
+/-- Non-interference: overwriting the raw value of a masked or denied node never changes the
+shaped result. -/
+theorem shape_non_interference (specs : Array FieldSpec) (raw : Array RawNode)
+    (auth : Array AuthDecision) (root j t : Nat) (b : Bool)
+    (h : authAt auth j = .silentMask ∨ authAt auth j = .denyError) :
+    shape specs (setValue raw j t b) auth root = shape specs raw auth root := by
+  rw [shape_eq]
+  apply shapeSpec_non_interference <;> assumption
+
+/-- Internal fields are never visible. -/
+theorem shape_internal_pruned (specs : Array FieldSpec) (raw : Array RawNode)
+    (auth : Array AuthDecision) (root : Nat) :
+    ∀ k ∈ List.range raw.size, (specAt specs raw k).isInternal = true →
+      ((shape specs raw auth root).node k).visible = false := by
+  rw [shape_eq]
+  apply shapeSpec_internal_pruned <;> assumption
+
+/-- The Non-Null invariant: a visible non-null node lists only visible children, and none of its
+Non-Null children is `null`. -/
+theorem shape_non_null_invariant (specs : Array FieldSpec) (raw : Array RawNode)
+    (auth : Array AuthDecision) (root : Nat) :
+    ∀ k ∈ List.range raw.size, ((shape specs raw auth root).node k).visible = true →
+      ((shape specs raw auth root).node k).isNull = false →
+      ∀ c ∈ ((shape specs raw auth root).node k).children.toList,
+        ((shape specs raw auth root).node c).visible = true ∧
+        ((specAt specs raw c).isNonNull = true →
+          ((shape specs raw auth root).node c).isNull = false) := by
+  rw [shape_eq]
+  apply shapeSpec_non_null_invariant <;> assumption
+
+/-- Bubbling: a Non-Null child whose value is `null` makes its parent `null`. -/
+theorem shape_bubbling (specs : Array FieldSpec) (raw : Array RawNode)
+    (auth : Array AuthDecision) (root : Nat) :
+    ∀ k ∈ List.range raw.size, ∀ c ∈ (raw.getD k default).children.toList,
+      k < c → c < raw.size → (specAt specs raw c).isInternal = false →
+      (specAt specs raw c).isNonNull = true → ((shape specs raw auth root).node c).isNull = true →
+      ((shape specs raw auth root).node k).isNull = true := by
+  rw [shape_eq]
+  apply shapeSpec_bubbling <;> assumption
+
+/-- Error recording: every error belongs to a non-internal node that is denied, or allowed with a
+`null` raw value in a Non-Null field. -/
+theorem shape_error_recording (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
+    (shape specs raw auth root).errors.all (fun e =>
+      !(specAt specs raw e.nodeIdx).isInternal &&
+        (decide (authAt auth e.nodeIdx = .denyError) ||
+          (decide (authAt auth e.nodeIdx = .allow) && (raw.getD e.nodeIdx default).isNull &&
+            (specAt specs raw e.nodeIdx).isNonNull))) = true := by
+  rw [shape_eq]
+  apply shapeSpec_error_recording <;> assumption
+
+/-- A masked node emits no error. -/
+theorem shape_silentMask_no_error (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root j : Nat)
+    (h : authAt auth j = .silentMask) :
+    (shape specs raw auth root).errors.all (fun e => decide (e.nodeIdx ≠ j)) = true := by
+  rw [shape_eq]
+  apply shapeSpec_silentMask_no_error <;> assumption
+
+/-- A visible denied node records an error. -/
+theorem shape_denyError_records_error (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
+    ∀ k ∈ List.range raw.size, authAt auth k = .denyError →
+      ((shape specs raw auth root).node k).visible = true →
+      ∃ e, e ∈ (shape specs raw auth root).errors.toList ∧ e.nodeIdx = k := by
+  rw [shape_eq]
+  apply shapeSpec_denyError_records_error <;> assumption
+
+/-- A visible allowed `null` in a Non-Null field records an error. -/
+theorem shape_non_null_records_error (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
+    ∀ k ∈ List.range raw.size, authAt auth k = .allow → (raw.getD k default).isNull = true →
+      (specAt specs raw k).isNonNull = true →
+      ((shape specs raw auth root).node k).visible = true →
+      ∃ e, e ∈ (shape specs raw auth root).errors.toList ∧ e.nodeIdx = k := by
+  rw [shape_eq]
+  apply shapeSpec_non_null_records_error <;> assumption
+
+/-- The `null` values: a node is `null` exactly when it is not allowed, its raw value is `null`,
+or a non-internal Non-Null child is `null` (bubbling). -/
+theorem shape_null_iff (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
+    ∀ k ∈ List.range raw.size, ((shape specs raw auth root).node k).isNull =
+      (decide (authAt auth k ≠ .allow) || (raw.getD k default).isNull ||
+        (raw.getD k default).children.any fun c =>
+          decide (k < c) && !(specAt specs raw c).isInternal && (specAt specs raw c).isNonNull &&
+            ((shape specs raw auth root).node c).isNull) := by
+  rw [shape_eq]
+  apply shapeSpec_null_iff <;> assumption
+
+/-- The visible nodes: a non-internal node is visible exactly when it is the root, or a child of a
+visible non-null node with a smaller index. -/
+theorem shape_visible_iff (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision) (root : Nat) :
+    ∀ k ∈ List.range raw.size, ((shape specs raw auth root).node k).visible =
+      (!(specAt specs raw k).isInternal &&
+        (decide (k = root) || (List.range k).any fun p =>
+          (raw.getD p default).children.contains k &&
+            ((shape specs raw auth root).node p).visible &&
+            !((shape specs raw auth root).node p).isNull)) := by
+  rw [shape_eq]
+  apply shapeSpec_visible_iff <;> assumption
+
+/-- The children of a shaped node: the visible children with a larger index, or none when the node
+is `null`. -/
+theorem shape_children (specs : Array FieldSpec) (raw : Array RawNode) (auth : Array AuthDecision)
+    (root : Nat) :
+    ∀ k ∈ List.range raw.size, ((shape specs raw auth root).node k).children =
+      if ((shape specs raw auth root).node k).isNull then #[]
+      else (raw.getD k default).children.filter fun c =>
+        decide (k < c) && ((shape specs raw auth root).node c).visible := by
+  rw [shape_eq]
+  apply shapeSpec_children <;> assumption
+
+/-- A `null` value carries no raw value. -/
+theorem shape_null_valTag (specs : Array FieldSpec) (raw : Array RawNode)
+    (auth : Array AuthDecision) (root : Nat) :
+    ∀ k ∈ List.range raw.size, ((shape specs raw auth root).node k).isNull = true →
+      ((shape specs raw auth root).node k).valTag = 0 ∧
+        ((shape specs raw auth root).node k).children = #[] := by
+  rw [shape_eq]
+  apply shapeSpec_null_valTag <;> assumption
+
+/-- An allowed non-null node keeps its raw value. -/
+theorem shape_allow_value (specs : Array FieldSpec) (raw : Array RawNode)
+    (auth : Array AuthDecision) (root : Nat) :
+    ∀ k ∈ List.range raw.size, ((shape specs raw auth root).node k).isNull = false →
+      ((shape specs raw auth root).node k).valTag = (raw.getD k default).valTag ∧
+        ((shape specs raw auth root).node k).specIdx = (raw.getD k default).specIdx := by
+  rw [shape_eq]
+  apply shapeSpec_allow_value <;> assumption
+
+/-- `data` is `null` exactly when the root is hidden or `null`. -/
+theorem shape_dataNull (specs : Array FieldSpec) (raw : Array RawNode)
+    (auth : Array AuthDecision) (root : Nat) :
+    (shape specs raw auth root).dataNull =
+      (!((shape specs raw auth root).node root).visible ||
+        ((shape specs raw auth root).node root).isNull) := by
+  rw [shape_eq]
+  apply shapeSpec_dataNull <;> assumption
+
+/-- A non-internal root is visible. -/
+theorem shape_root_visible (specs : Array FieldSpec) (raw : Array RawNode)
+    (auth : Array AuthDecision) (root : Nat) (hk : root < raw.size)
+    (hi : (specAt specs raw root).isInternal = false) :
+    ((shape specs raw auth root).node root).visible = true := by
+  rw [shape_eq]
+  apply shapeSpec_root_visible <;> assumption
+
+/-- A denied non-internal root records an error at the empty path. -/
 theorem shape_root_denied (specs : Array FieldSpec) (raw : Array RawNode)
     (auth : Array AuthDecision) (root : Nat) (hk : root < raw.size)
     (hi : (specAt specs raw root).isInternal = false) (ha : authAt auth root = .denyError) :
     (shape specs raw auth root).dataNull = true ∧
       (shape specs raw auth root).errors = #[⟨root, #[]⟩] := by
-  have hr : raw[root]? = some raw[root] := Array.getElem?_eq_getElem hk
-  obtain ⟨m, hm⟩ : ∃ m, raw.size = m + 1 := ⟨raw.size - 1, by omega⟩
-  refine ⟨?_, ?_⟩
-  · simp [shape, nullAt_not_allow _ _ _ _ _ (by simp [ha] : authAt auth root ≠ .allow)]
-  · simp only [shape, hm, walk, hr, hi, ha]
-    simp
+  rw [shape_eq]
+  apply shapeSpec_root_denied <;> assumption
 
 end Grafir.Shaper

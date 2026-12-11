@@ -60,7 +60,8 @@ instance (priority := high) : SampleableExt (Array AuthDecision) :=
 instance (priority := high) : Arbitrary String := ⟨Gen.elements ["a", "b", ""] (by decide)⟩
 
 set_option assay.maxSize 6 in
-#assay Grafir.Shaper.shape Grafir.Shaper.nullAt Grafir.Shaper.walk Grafir.Shaper.mkNode using
+#assay Grafir.Shaper.shape Grafir.Shaper.nullTable Grafir.Shaper.fillNull Grafir.Shaper.nullStep
+  Grafir.Shaper.walkAcc Grafir.Shaper.mkNodeFast using
   Grafir.Shaper.shape_non_interference Grafir.Shaper.shape_internal_pruned
   Grafir.Shaper.shape_non_null_invariant Grafir.Shaper.shape_bubbling
   Grafir.Shaper.shape_null_iff Grafir.Shaper.shape_visible_iff Grafir.Shaper.shape_children

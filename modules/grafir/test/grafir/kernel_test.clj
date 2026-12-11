@@ -306,3 +306,41 @@
                                          {:message "Cannot return null for non-nullable field" :path path}))
                                      (reached-paths tree))]
                   (= (vec expected) (vec errors)))))
+
+
+(defn- wide-result-tree
+  "A response with `n` list items of 4 fields each (`5n + 2` kernel nodes): a
+  Non-Null field, a nullable field, a denied field, and an internal field."
+  [n]
+  {:children [{:name :users
+               :items (vec (for [i (range n)]
+                             {:children [{:name :id :non-null? true :value (str i)}
+                                         {:name :name :value "x"}
+                                         {:name :email :auth :deny :value "a@b"}
+                                         {:name :owner-id :internal? true :value i}]}))}]})
+
+
+(defn- best-ms
+  "The fastest of `runs` timed calls of `f`, in milliseconds, after `runs`
+  warm-up calls."
+  [runs f]
+  (dotimes [_ runs] (f))
+  (apply min (repeatedly runs (fn []
+                                (let [start (System/nanoTime)]
+                                  (f)
+                                  (/ (- (System/nanoTime) start) 1e6))))))
+
+
+(deftest shape-result-scales-linearly-test
+  (let [mid (wide-result-tree 1000)
+        large (wide-result-tree 2000)]
+    (testing "large results are shaped completely"
+      (let [{:keys [data errors]} (kernel/shape-result large)]
+        (is (= 2000 (count (:users data))))
+        (is (= {:id "1999" :name "x" :email nil} (peek (:users data))))
+        (is (= 2000 (count errors)))
+        (is (= ["users" 1999 "email"] (:path (peek errors))))))
+    (testing "shaping 5,000 nodes takes well under 250 ms"
+      (is (< (best-ms 3 #(kernel/shape-result mid)) 250)))
+    (testing "shaping 10,000 nodes takes well under 500 ms"
+      (is (< (best-ms 3 #(kernel/shape-result large)) 500)))))
