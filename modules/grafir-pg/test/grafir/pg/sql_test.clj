@@ -35,7 +35,7 @@
              :offset 10})]
       (is (str/includes? q "SELECT \"_t\".\"id\" AS \"id\", \"_t\".\"name\" AS \"name\" FROM \"users\" AS \"_t\""))
       (is (str/includes? q "WHERE \"_t\".\"tenant_id\" = ? AND \"_t\".\"id\" IN (?) AND \"_t\".\"name\" ILIKE ?"))
-      (is (str/includes? q "ORDER BY \"_t\".\"name\" DESC, \"_t\".\"id\" ASC"))
+      (is (str/includes? q "ORDER BY \"_t\".\"name\" DESC NULLS LAST, \"_t\".\"id\" ASC"))
       (is (str/includes? q "LIMIT ? OFFSET ?"))
       ;; Never interpolates user values into SQL text
       (is (not (str/includes? q "acme")))
@@ -63,7 +63,7 @@
       (is (str/includes? q "FROM unnest(?::uuid[]) WITH ORDINALITY AS \"_p\"(\"_k\", \"_ord\")"))
       (is (str/includes? q "CROSS JOIN LATERAL ("))
       (is (str/includes? q "WHERE \"_t\".\"author_id\" = \"_p\".\"_k\""))
-      (is (str/includes? q "ORDER BY \"_t\".\"created_at\" DESC, \"_t\".\"id\" ASC"))
+      (is (str/includes? q "ORDER BY \"_t\".\"created_at\" DESC NULLS LAST, \"_t\".\"id\" ASC"))
       (is (str/includes? q "LIMIT ?"))
       (is (str/ends-with? q "ORDER BY \"_p\".\"_ord\""))
       (is (= [:$parent-keys 10] params))))
@@ -156,7 +156,7 @@
              :sort {:by :created_at :dir :desc}
              :cursor cursor
              :field-max 10})]
-      (is (str/includes? q "(\"_t\".\"created_at\" < ? OR (\"_t\".\"created_at\" = ? AND \"_t\".\"id\" > ?))"))
+      (is (str/includes? q "(\"_t\".\"created_at\" < ? OR (\"_t\".\"created_at\" = ? AND \"_t\".\"id\" > ?) OR \"_t\".\"created_at\" IS NULL)"))
       (is (= 4 (count params)))
       (is (= u1 (nth params 2)))
       (is (= 10 (nth params 3))))

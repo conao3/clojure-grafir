@@ -144,7 +144,20 @@ An adapter may also implement the optional `PlanningAdapter` protocol:
   (plan-parent-key [adapter field-info]))  ; parent field keying a :child batch
 ```
 
-Without it, a root field bound to the adapter is a `:root` step, a nested field with a composite type is a `:child` step keyed by the parent `:id`, and other fields are read from the parent record. `plan-step` receives an adapter-agnostic step context (`:kind`, `:field-def`, `:parent-type-def`, `:target-type-def`, `:selection`, `:args`, `:ctx`, `:policies`, `:field-max`, `:cardinality`, `:parent-key-field`). grafir executes steps through the generic keys `:step/adapter`, `:step/batch?`, and `:step/batch-parent-key`: a batch step returns a map from parent key value to that parent's value.
+Without it, a root field bound to the adapter is a `:root` step, a nested field with a composite type is a `:child` step keyed by the parent `:id`, and other fields are read from the parent record. The field-info map passed to `PlanningAdapter` also carries `:all-types` (every compiled type definition). `plan-step` receives an adapter-agnostic step context (`:kind`, `:field-def`, `:parent-type-def`, `:target-type-def`, `:all-types`, `:selection`, `:args`, `:ctx`, `:policies`, `:field-max`, `:cardinality`, `:parent-key-field`). `validate-plan-field` receives `auth-meta` with `:masked-fields`, `:ctx`, `:policies`, and `:all-types`. grafir executes steps through the generic keys `:step/adapter`, `:step/batch?`, and `:step/batch-parent-key`: a batch step returns a map from parent key value to that parent's value.
+
+Two more optional protocols hook into execution without coupling grafir to any driver:
+
+```clojure
+(defprotocol FieldValueAdapter
+  (read-field-value [adapter field-info parent-val]))   ; plain field reads
+
+(defprotocol OperationAdapter
+  (wrap-operation [adapter exec-ctx op-info thunk]))    ; whole read operation
+```
+
+- `read-field-value` replaces the default map lookup for resolver-less fields bound to the adapter (`field-info` is `{:field-name :field-def :parent-type}`), so an adapter can resolve column aliases and decode driver values in records returned by Clojure resolvers. The executor resolves which adapters implement it once per request.
+- `wrap-operation` wraps the level-by-level execution of a query operation (never mutations, never `explain`). It must call `(thunk overrides)` exactly once; `overrides` is merged into the adapter context of every step. `op-info` is `{:operation :query :step-count n}` with the number of plan steps bound to that adapter.
 
 `grafir` core knows nothing about JDBC or PostgreSQL; `grafir-pg` registers an adapter implementing `DataSourceAdapter` and `PlanningAdapter` and keeps every `:pg/*` key inside `grafir-pg`.
 
@@ -182,6 +195,77 @@ Trusted Documents (`grafir.plan/trusted-store`) pre-registers approved documents
 
 ## PostgreSQL Adapter (`modules/grafir-pg/`)
 
-- **Per-level batch SQL**: Root queries emit parameterized `SELECT ... FROM "table" ...`. Child relation steps emit `FROM unnest(?::...) WITH ORDINALITY AS _p(k, ord) CROSS JOIN LATERAL (SELECT ... FROM "child" WHERE ... ORDER BY ... LIMIT ? OFFSET ?)` so per-parent Top-N limits and deterministic ordering hold for every parent row. Many-to-many relations join through the declared join table inside the `LATERAL` subquery.
-- **SQL Authorization**: Row-level predicates compile into parameterized `WHERE` clauses. Nullable `:on-deny :mask` fields compile into `CASE WHEN <pred> THEN "col" ELSE NULL END AS "col"` (silent `null`, zero error). `:mask` on Non-Null fields fails at schema compile time; referencing masked columns in filter, sort, or cursor arguments fails at plan time.
-- **Transactions and Error Safety**: Supports `:pg/consistent-read? true` (`REPEATABLE READ READ ONLY` transaction spanning all read levels), accepts `:pg/tx` from a Clojure mutation resolver, propagates `:timeout-ms` via `SET LOCAL statement_timeout`, validates all SQL identifiers strictly, and masks `PSQLException` internals.
+`(grafir.pg.core/adapter opts)` accepts `:pg/datasource` (or `:datasource`), `:pg/consistent-read?`, `:max-offset` (default `10000`), and `:type-mappers`. The adapter implements `DataSourceAdapter`, `PlanningAdapter`, `FieldValueAdapter`, and `OperationAdapter`.
+
+### Schema keys
+
+| Key | On | Meaning |
+|---|---|---|
+| `:pg/table`, `:pg/schema`, `:pg/pk`, `:pg/pk-type` | type (or root field) | table, PostgreSQL schema, primary key column, and its type |
+| `:pg/columns` | type | unexposed DB columns and their types (`{:author_id :uuid}` or `{:author_id {:pg/type :uuid}}`) usable by `:pg/row-authz`, `:requires`, and `:pg/parent-key` |
+| `:pg/row-authz` | type or field | row-level rule compiled into `WHERE` |
+| `:pg/column`, `:pg/type` | field | DB column name (defaults to the field name) and PostgreSQL type |
+| `:pg/fk`, `:pg/parent-key`, `:pg/parent-key-type`, `:pg/join` | relation field | child FK column, parent key field, its type, and many-to-many join table |
+| `:pg/args` | root or relation field | maps GraphQL arguments to predicates: `{:id :id}` or `{:id {:column :id :pg-type :uuid :op := :required? false}}` with ops `:= :!= :< :<= :> :>= :in :ilike` |
+| `:pg/filters`, `:pg/sorts` | list field | allowlisted `filter` and `sort` argument entries |
+| `:pg/pagination`, `:pg/max-offset` | list field | `:cursor`, `:offset`, or `:both` (default), and the maximum `offset` |
+| `:pg/connection?` | connection field | Relay-style connection helper |
+
+Every argument of a SQL-backed `:pg` field (one without `:resolve` or `:batch-resolve`) must be a reserved argument (`filter`, `sort`, `cursor`, `after`, `limit`, `first`, `offset`) or be mapped by `:pg/args`; any other argument fails schema compilation, so an argument is never silently ignored. A `:pg/args` argument that is not provided omits its predicate (or matches nothing when `:required? true`); an argument explicitly provided as `null` matches nothing, so an optional key argument never degrades into an unfiltered query.
+
+### Per-level batch SQL
+
+Root queries emit parameterized `SELECT ... FROM "table" ...`. Child relation steps emit `FROM unnest(?::...) WITH ORDINALITY AS _p(k, ord) CROSS JOIN LATERAL (SELECT ... FROM "child" WHERE ... ORDER BY ... LIMIT ? OFFSET ?)` so per-parent Top-N limits and deterministic ordering hold for every parent row. Many-to-many relations join through the declared join table inside the `LATERAL` subquery. A belongs-to relation uses `:pg/fk :id` with `:pg/parent-key` naming the parent's FK column (a field or an unexposed `:pg/columns` entry); the planner injects that key as an internal helper column, and the Verified Kernel Shaper prunes it.
+
+Column names and types resolve against the whole target type (every column field plus `:pg/columns`), not only the selected fields, so row rules over unselected camelCase fields (mapped by `:pg/column`) or unexposed columns always use the right DB name and type. Selected fields' `:requires` that name `:pg/columns` entries are fetched as helper columns.
+
+### Filters, sorts, and pagination
+
+- Filter ops: `:= :!= :< :<= :> :>= :in :ilike`, `:is-null` (`true` -> `IS NULL`, `false` -> `IS NOT NULL`), and `:ilike-any` over `:columns` (`{:search {:columns [:name :email] :op :ilike-any}}` -> `("_t"."name" ILIKE ? OR "_t"."email" ILIKE ?)`).
+- `sort` accepts `{by: F, dir: D}` (one-element lists too), `[F D]`, or `F`. Field names may be strings (GraphQL enum values) or keywords and match the `:pg/sorts` allowlist exactly, then case-insensitively; directions are case-insensitive.
+- `ORDER BY` puts the sort column first with `NULLS LAST` (both directions), then the primary key ascending. Keyset cursors (`{v, pk}`) continue with `(col > ? OR (col = ? AND pk > ?) OR col IS NULL)` (`<` for `DESC`), and a cursor whose `v` is `NULL` continues with `(col IS NULL AND pk > ?)`, so rows with NULL sort keys are never skipped.
+- `:pg/pagination` rejects `cursor`/`after` on `:offset` fields and `offset` on `:cursor` fields; `offset` above `:pg/max-offset` (field), `:max-offset` (adapter), or `10000` is rejected.
+- Client input errors (`:invalid-cursor`, `:invalid-limit`, `:invalid-offset`, `:invalid-sort`, `:invalid-filter`, `:invalid-argument`, `:offset-limit-exceeded`, `:pagination-mode-violation`, including values that fail PostgreSQL type encoding) are public errors with `extensions.code` `BAD_USER_INPUT`.
+
+### Connections
+
+A field with `:pg/connection? true` returns a connection object type whose `edges` list items carry `node` (a `:pg` type) and `cursor`, plus `pageInfo { hasNextPage hasPreviousPage startCursor endCursor }`. The node type supplies the table, primary key, row rule, and masks. The page size `n` is `min(first or limit, the field's :max or the default list max, the edges field's list max)`, so the static cost bound stays sound. The SQL fetches `LIMIT n + 1` rows (visible in `explain`) with the active sort value and primary key as helper columns; execution returns `n` edges, `hasNextPage` is true when `n + 1` rows arrived, each cursor encodes the edge's sort value and primary key, and `hasPreviousPage` is true when an `after`/`cursor` or a positive `offset` was given. A connection over a child relation (`:pg/fk` / `:pg/join`) builds one connection per parent.
+
+### SQL authorization
+
+Row-level predicates compile into parameterized `WHERE` clauses and nullable `:on-deny :mask` fields compile into `CASE WHEN <pred> THEN "col" ELSE NULL END AS "col"` (silent `null`, zero error). Rules are first partially evaluated by `grafir.auth/simplify-rule` with `ctx` and the coerced arguments, so `[:role r]`, `[:authenticated]`, and `[:ctx-fn f]` fold into `TRUE` / `FALSE`. The principal comes from `grafir.auth/ctx-user-id` (`:user-id`, `:ctx/user-id`, `:sub`, `:ctx/sub`).
+
+| Predicate | SQL |
+|---|---|
+| `[:self col]` | `"_t"."col" = ?` (`FALSE` without a principal) |
+| `[:= col :ctx/k]`, `[:= col :arg/k]` | `"_t"."col" = ?`, `FALSE` when the value is `nil` |
+| `[:= col nil]` (literal), `[:is-null col]` | `"_t"."col" IS NULL` |
+| `[:in col rhs]` | `"_t"."col" = ANY(?::type[])` for `:ctx/*`, `:arg/*` / `[:arg :k]`, or a literal set or vector (sorted deterministically); `FALSE` when `rhs` is `nil` or empty; the column type must be known |
+| `[:in value col]` | `? = ANY("_t"."col")` over an array column |
+| `[:and ...]`, `[:or ...]`, `[:not p]` | combined with constant folding |
+
+`[:record-fn f]` (also behind a named policy) and `[:in col col]` cannot run in SQL: `:pg/row-authz` and masked column rules using them fail at schema compile time. `:on-deny :mask` on a Non-Null field fails at schema compile time. Filtering, sorting, cursor pagination, or `:pg/args` over a masked column fail at plan time unless that column's `:auth` rule statically evaluates to `:allow` for the request `ctx` (for example an operator filtering by `User.email`). For connections, the emitted cursors expose the sort value, so sorting a connection by any field whose `:auth` rule is not statically `:allow` is rejected as well.
+
+### Types and output alignment
+
+Supported PostgreSQL types: `:uuid`, `:text`, `:varchar`, `:citext`, `:int2`, `:int4`, `:int8`, `:float4`, `:float8`, `:numeric`, `:bool`, `:date`, `:timestamptz`, `:jsonb`, `:inet`, `[:array t]`, and `[:pg-enum name]`. `citext` and `inet` parameters bind as typed `PGobject`s so comparisons use their operators (case-insensitive `citext` equality). Unknown types fail at compile time. Custom types register through `:type-mappers`:
+
+```clojure
+(grafir.pg.core/adapter
+  {:type-mappers {:macaddr {:sql "macaddr"          ; validated identifier
+                            :encode (fn [v] ...)    ; Clojure -> JDBC parameter
+                            :decode (fn [v] ...)    ; JDBC value -> Clojure
+                            :to-string (fn [v] ...) ; optional String/ID rendering
+                            :graphql :String}}})
+```
+
+Rows decode into typed values (`UUID`, `Instant`, `LocalDate`, `BigDecimal`, Clojure maps for `jsonb`, keywords for enums), and parent keys, cursors, and authorization read those typed values. At leaf read time a value bound to the built-in `String` or `ID` scalar is rendered as a string (`int8` as decimal text, `timestamptz` and `date` as ISO-8601, `jsonb` as JSON text); values bound to custom scalars such as `DateTime` or `JSON` keep their typed representation. Bind `int8` to `String`, `ID`, or a custom 64-bit scalar, because a value beyond 32 bits fails the built-in `Int`.
+
+`read-field-value` also reads records returned by Clojure resolvers, such as an `INSERT ... RETURNING *` row from a mutation: a field matches its alias, then its `:pg/column` (including table-qualified keys such as `:posts/view_count`), and raw driver values decode through `:pg/type`. Child relations below such a record read their parent keys from the record directly, so return unqualified column keys (`next.jdbc.result-set/as-unqualified-maps`) when the selection traverses relations.
+
+### Transactions, timeouts, and errors
+
+- `:pg/consistent-read? true` (adapter option, or `:adapter-ctx` per request, which takes precedence) runs every level of a read operation with two or more `:pg` steps inside one `REPEATABLE READ READ ONLY` transaction (`OperationAdapter`), unless the request already supplies `:pg/tx`. `grafir.pg.core/with-consistent-read` opens such a snapshot explicitly.
+- A Clojure mutation resolver may hand its open transaction to post-mutation selection sets through `:grafir/ctx-updates {:pg/tx tx}`.
+- Each step runs with the remaining request budget (`:timeout-ms`): inside grafir's own snapshot transaction `SET LOCAL statement_timeout` runs once; on a caller's open transaction the previous transaction-local value is saved and restored around each statement, so it never leaks into the caller's later statements; on a datasource each statement runs in a short transaction with `SET LOCAL`, so pooled connections never keep the setting. JDBC statement timeouts apply as well.
+- SQL identifiers are validated strictly. `SQLException`s become `ex-info` `"Database query failed"` with `{:grafir/error :db-error :grafir/error-kind :database :sql-state ...}` and the original exception as its cause, so `:on-error` sees the cause while the GraphQL response shows only `"Internal server error"`.

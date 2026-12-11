@@ -2,8 +2,9 @@
   "Offline parameterized PostgreSQL query compiler for grafir-pg.
 
    Compiles root queries, per-level LATERAL Top-N child batch queries (both
-   direct FK and many-to-many join tables), schema-declared filters/sorts/cursor
-   pagination, SQL row-level WHERE authorization, and silent CASE WHEN column
+   direct FK and many-to-many join tables), schema-declared argument
+   predicates, filters, sorts, cursor or offset pagination, connection page
+   queries, SQL row-level WHERE authorization, and silent CASE WHEN column
    masking into deterministic [sql & params] vectors with zero DB connection."
   (:require
     [clojure.data.json :as json]
@@ -15,6 +16,7 @@
       StandardCharsets)
     (java.time
       Instant
+      LocalDate
       OffsetDateTime)
     (java.util
       Base64
@@ -23,7 +25,23 @@
 
 (def supported-filter-ops
   "Set of supported schema-declared SQL filter operators."
+  #{:= :!= :< :<= :> :>= :in :ilike :is-null :ilike-any})
+
+
+(def supported-arg-ops
+  "Set of supported :pg/args comparison operators."
   #{:= :!= :< :<= :> :>= :in :ilike})
+
+
+(def reserved-args
+  "GraphQL argument names that grafir-pg interprets as pagination, filter, and
+   sort arguments on every :pg field."
+  #{:filter :sort :cursor :after :limit :first :offset})
+
+
+(def default-max-offset
+  "Default upper bound on the :offset argument."
+  10000)
 
 
 (def ^:private op->sql
@@ -36,14 +54,50 @@
    :ilike "ILIKE"})
 
 
+(defn bad-user-input
+  "Returns a public ex-info for invalid client input (BAD_USER_INPUT)."
+  [msg error-kw data]
+  (ex-info msg (merge data {:grafir/error error-kw
+                            :grafir/public? true
+                            :extensions {:code "BAD_USER_INPUT"}})))
+
+
+(defn- encode-user-value
+  "Encodes a client-supplied value, turning encoding failures into a public
+   BAD_USER_INPUT error tagged with error-kw."
+  [pg-type v error-kw]
+  (if (and pg-type (some? v))
+    (try
+      (types/encode-param pg-type v)
+      (catch Exception e
+        (throw (ex-info (str "Invalid value " (pr-str v) " for PostgreSQL type " (pr-str pg-type))
+                        {:grafir/error error-kw
+                         :grafir/public? true
+                         :extensions {:code "BAD_USER_INPUT"}}
+                        e))))
+    v))
+
+
+(defn- maybe-encode
+  [pg-type v]
+  (if (and pg-type (some? v))
+    (types/encode-param pg-type v)
+    v))
+
+
+;; ---------------------------------------------------------------------------
+;; Cursors
+;; ---------------------------------------------------------------------------
+
 (defn- cursor-json-value
   [v]
   (cond
     (instance? UUID v) (str v)
     (instance? Instant v) (str v)
     (instance? OffsetDateTime v) (str v)
+    (instance? LocalDate v) (str v)
     (keyword? v) (name v)
-    (instance? BigDecimal v) (str v)
+    (instance? BigDecimal v) (.toPlainString ^BigDecimal v)
     :else v))
 
 
@@ -56,43 +110,64 @@
                     {:grafir/error :invalid-cursor
                      :cursor cursor-map})))
   (let [payload (into {} (map (fn [[k v]] [(name k) (cursor-json-value v)])) cursor-map)
-        json-str (json/write-str payload)
+        ^String json-str (json/write-str payload)
         bytes (.getBytes json-str StandardCharsets/UTF_8)]
     (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) bytes)))
 
 
 (defn decode-cursor
   "Decodes a URL-safe Base64 cursor string back into a Clojure map with keyword keys.
-   Throws ex-info on malformed cursor input."
+   Throws a public BAD_USER_INPUT ex-info on malformed cursor input."
   [cursor-str]
   (when-not (and (string? cursor-str) (seq cursor-str))
-    (throw (ex-info "Invalid cursor: expected non-empty string"
-                    {:grafir/error :invalid-cursor
-                     :cursor cursor-str})))
+    (throw (bad-user-input "Invalid cursor: expected non-empty string"
+                           :invalid-cursor {})))
   (try
     (let [bytes (.decode (Base64/getUrlDecoder) ^String cursor-str)
           s (String. bytes StandardCharsets/UTF_8)
           parsed (json/read-str s :key-fn keyword)]
       (when-not (map? parsed)
-        (throw (ex-info "Invalid cursor payload: expected JSON object"
-                        {:grafir/error :invalid-cursor})))
+        (throw (bad-user-input "Invalid cursor payload: expected JSON object"
+                               :invalid-cursor {})))
       parsed)
     (catch clojure.lang.ExceptionInfo e
       (throw e))
     (catch Exception e
       (throw (ex-info "Malformed pagination cursor"
-                      {:grafir/error :invalid-cursor}
+                      {:grafir/error :invalid-cursor
+                       :grafir/public? true
+                       :extensions {:code "BAD_USER_INPUT"}}
                       e)))))
 
+
+;; ---------------------------------------------------------------------------
+;; Authorization predicates
+;; ---------------------------------------------------------------------------
 
 (defn- ctx-key?
   [x]
   (and (keyword? x) (= "ctx" (namespace x))))
 
 
-(defn- record-field-key?
+(defn- arg-key?
   [x]
-  (and (keyword? x) (not (ctx-key? x))))
+  (and (keyword? x) (= "arg" (namespace x))))
+
+
+(defn- arg-ref?
+  [x]
+  (or (arg-key? x)
+      (and (vector? x)
+           (= 2 (count x))
+           (= :arg (first x))
+           (keyword? (second x)))))
+
+
+(defn- column-ref?
+  "Returns true if x names a record field (a table column) in a grafir.auth
+   predicate, mirroring grafir.auth operand classification."
+  [x]
+  (and (keyword? x) (not (ctx-key? x)) (not (arg-key? x))))
 
 
 (defn- read-ctx-value
@@ -102,11 +177,25 @@
     (get ctx (keyword (name k)))))
 
 
-(defn- ctx-user-id
-  [ctx]
-  (if (contains? ctx :user-id)
-    (:user-id ctx)
-    (:ctx/user-id ctx)))
+(defn- read-arg-value
+  [args x]
+  (let [k (if (keyword? x) (keyword (name x)) (second x))]
+    (if (contains? args k)
+      (get args k)
+      (get args (name k)))))
+
+
+(defn- static-value
+  [ctx args x]
+  (cond
+    (ctx-key? x) (read-ctx-value ctx x)
+    (arg-ref? x) (read-arg-value args x)
+    :else x))
+
+
+(defn- principal-ref?
+  [x]
+  (or (ctx-key? x) (arg-ref? x)))
 
 
 (defn- resolve-db-col
@@ -114,129 +203,204 @@
   (or (get column-map field-kw) field-kw))
 
 
-(defn- maybe-encode
-  [pg-type v]
-  (if (and pg-type (some? v))
-    (types/encode-param pg-type v)
-    v))
+(defn- column-pg-type
+  [col-types db-col field-kw]
+  (or (get col-types db-col) (get col-types field-kw)))
+
+
+(defn- deterministic-values
+  [coll]
+  (if (set? coll)
+    (vec (sort-by (juxt (comp str type) str) coll))
+    (vec coll)))
+
+
+(defn- non-sql-rule!
+  [node]
+  (throw (ex-info (str "Authorization predicate cannot be compiled to SQL: " (pr-str node))
+                  {:grafir/error :non-sql-auth-predicate
+                   :rule node})))
+
+
+(def ^:private false-sql {:sql "FALSE" :params []})
+(def ^:private true-sql {:sql "TRUE" :params []})
+
+
+(defn- compile-eq
+  [left right {:keys [table-alias column-map col-types]} ctx args]
+  (let [left-col? (column-ref? left)
+        right-col? (column-ref? right)]
+    (cond
+      (and left-col? right-col?)
+      {:sql (str (types/quote-qualified table-alias (resolve-db-col left column-map))
+                 " = "
+                 (types/quote-qualified table-alias (resolve-db-col right column-map)))
+       :params []}
+
+      (or left-col? right-col?)
+      (let [[col other] (if left-col? [left right] [right left])
+            db-col (resolve-db-col col column-map)
+            v (static-value ctx args other)]
+        (cond
+          ;; A :ctx/* or :arg/* operand that is nil fails closed (never IS NULL).
+          (and (principal-ref? other) (nil? v)) false-sql
+          ;; A literal nil is an intentional NULL check.
+          (nil? v) {:sql (str (types/quote-qualified table-alias db-col) " IS NULL")
+                    :params []}
+          :else {:sql (str (types/quote-qualified table-alias db-col) " = ?")
+                 :params [(maybe-encode (column-pg-type col-types db-col col) v)]}))
+
+      :else
+      (let [lv (static-value ctx args left)
+            rv (static-value ctx args right)]
+        (if (or (and (principal-ref? left) (nil? lv))
+                (and (principal-ref? right) (nil? rv))
+                (not= (if (uuid? lv) (str lv) lv) (if (uuid? rv) (str rv) rv)))
+          false-sql
+          true-sql)))))
+
+
+(defn- array-elem-type
+  [pg-type]
+  (when (and (vector? pg-type) (= :array (first pg-type)))
+    (second pg-type)))
+
+
+(defn- compile-in
+  [node lhs rhs {:keys [table-alias column-map col-types]} ctx args]
+  (let [lhs-col? (column-ref? lhs)
+        rhs-col? (column-ref? rhs)]
+    (cond
+      (and lhs-col? (not rhs-col?))
+      (let [db-col (resolve-db-col lhs column-map)
+            pg-type (column-pg-type col-types db-col lhs)
+            coll (static-value ctx args rhs)]
+        (cond
+          (not (and (or (set? coll) (sequential? coll)) (seq coll))) false-sql
+          (nil? pg-type)
+          (throw (ex-info (str "[:in] authorization over column " (pr-str db-col)
+                               " requires a known :pg/type")
+                          {:grafir/error :non-sql-auth-predicate
+                           :rule node}))
+          :else
+          {:sql (str (types/quote-qualified table-alias db-col)
+                     " = ANY(?::" (types/pg-type-sql pg-type) "[])")
+           :params [(types/pg-array pg-type (deterministic-values coll))]}))
+
+      (and rhs-col? (not lhs-col?))
+      (let [db-col (resolve-db-col rhs column-map)
+            elem-type (array-elem-type (column-pg-type col-types db-col rhs))
+            v (static-value ctx args lhs)]
+        (cond
+          (nil? v) false-sql
+          (nil? elem-type)
+          (throw (ex-info (str "[:in <value> <column>] authorization requires an array :pg/type on "
+                               (pr-str db-col))
+                          {:grafir/error :non-sql-auth-predicate
+                           :rule node}))
+          :else
+          {:sql (str "? = ANY(" (types/quote-qualified table-alias db-col) ")")
+           :params [(maybe-encode elem-type v)]}))
+
+      (and lhs-col? rhs-col?)
+      (non-sql-rule! node)
+
+      :else
+      (let [v (static-value ctx args lhs)
+            coll (static-value ctx args rhs)]
+        (if (and (some? v)
+                 (or (set? coll) (sequential? coll))
+                 (some #(= (if (uuid? v) (str v) v) (if (uuid? %) (str %) %)) coll))
+          true-sql
+          false-sql)))))
 
 
 (defn compile-auth-pred
   "Compiles a grafir.auth predicate into a parameterized SQL boolean expression
    {:sql string :params vector}.
 
-   Simplifies the predicate against ctx using grafir.auth/simplify-rule first so
-   static :role checks fold into TRUE/FALSE or short-circuit."
+   Simplifies the predicate against ctx and the coerced field args using
+   grafir.auth/simplify-rule first, so static :role, :authenticated, and
+   :ctx-fn checks fold into TRUE/FALSE or short-circuit. A :ctx/* or :arg/*
+   operand that is nil fails closed to FALSE; use [:is-null col] for NULL
+   checks."
   ([rule ctx]
    (compile-auth-pred rule ctx nil))
-  ([rule ctx {:keys [policies table-alias column-map col-types]}]
-   (let [simplified (auth/simplify-rule rule ctx policies)]
+  ([rule ctx {:keys [policies table-alias column-map col-types args] :as opts}]
+   (let [simplified (auth/simplify-rule rule ctx policies args)]
      (letfn [(compile-node
                [node]
                (cond
-                 (or (true? node) (= :allow node))
-                 {:sql "TRUE" :params []}
-
-                 (or (false? node) (= :deny node))
-                 {:sql "FALSE" :params []}
+                 (or (true? node) (= :allow node)) true-sql
+                 (or (false? node) (= :deny node)) false-sql
 
                  (vector? node)
-                 (let [[op & args] node]
+                 (let [[op & rargs] node]
                    (case op
                      :self
-                     (let [field-kw (first args)
+                     (let [field-kw (first rargs)
                            db-col (resolve-db-col field-kw column-map)
-                           uid (ctx-user-id ctx)
-                           pg-type (or (get col-types db-col) (get col-types field-kw))]
+                           uid (auth/ctx-user-id ctx)]
                        (if (nil? uid)
-                         {:sql "FALSE" :params []}
+                         false-sql
                          {:sql (str (types/quote-qualified table-alias db-col) " = ?")
-                          :params [(maybe-encode pg-type uid)]}))
+                          :params [(maybe-encode (column-pg-type col-types db-col field-kw) uid)]}))
+
+                     :is-null
+                     {:sql (str (types/quote-qualified table-alias (resolve-db-col (first rargs) column-map))
+                                " IS NULL")
+                      :params []}
 
                      :=
-                     (let [[left right] args
-                           left-col? (record-field-key? left)
-                           right-col? (record-field-key? right)]
-                       (cond
-                         (and left-col? right-col?)
-                         (let [lc (resolve-db-col left column-map)
-                               rc (resolve-db-col right column-map)]
-                           {:sql (str (types/quote-qualified table-alias lc)
-                                      " = "
-                                      (types/quote-qualified table-alias rc))
-                            :params []})
+                     (compile-eq (first rargs) (second rargs) opts ctx args)
 
-                         left-col?
-                         (let [lc (resolve-db-col left column-map)
-                               rv (if (ctx-key? right) (read-ctx-value ctx right) right)
-                               pg-type (or (get col-types lc) (get col-types left))]
-                           (if (nil? rv)
-                             {:sql (str (types/quote-qualified table-alias lc) " IS NULL")
-                              :params []}
-                             {:sql (str (types/quote-qualified table-alias lc) " = ?")
-                              :params [(maybe-encode pg-type rv)]}))
-
-                         right-col?
-                         (let [rc (resolve-db-col right column-map)
-                               lv (if (ctx-key? left) (read-ctx-value ctx left) left)
-                               pg-type (or (get col-types rc) (get col-types right))]
-                           (if (nil? lv)
-                             {:sql (str (types/quote-qualified table-alias rc) " IS NULL")
-                              :params []}
-                             {:sql (str (types/quote-qualified table-alias rc) " = ?")
-                              :params [(maybe-encode pg-type lv)]}))
-
-                         :else
-                         (let [lv (if (ctx-key? left) (read-ctx-value ctx left) left)
-                               rv (if (ctx-key? right) (read-ctx-value ctx right) right)]
-                           {:sql (if (= lv rv) "TRUE" "FALSE") :params []})))
+                     :in
+                     (compile-in node (first rargs) (second rargs) opts ctx args)
 
                      :and
-                     (loop [remaining args
+                     (loop [remaining rargs
                             sqls []
                             params []]
                        (if (empty? remaining)
                          (case (count sqls)
-                           0 {:sql "TRUE" :params []}
+                           0 true-sql
                            1 {:sql (first sqls) :params params}
                            {:sql (str "(" (str/join " AND " sqls) ")")
                             :params params})
                          (let [{:keys [sql] p :params} (compile-node (first remaining))]
                            (cond
-                             (= "FALSE" sql) {:sql "FALSE" :params []}
+                             (= "FALSE" sql) false-sql
                              (= "TRUE" sql) (recur (rest remaining) sqls params)
                              :else (recur (rest remaining)
                                           (conj sqls sql)
                                           (into params p))))))
 
                      :or
-                     (loop [remaining args
+                     (loop [remaining rargs
                             sqls []
                             params []]
                        (if (empty? remaining)
                          (case (count sqls)
-                           0 {:sql "FALSE" :params []}
+                           0 false-sql
                            1 {:sql (first sqls) :params params}
                            {:sql (str "(" (str/join " OR " sqls) ")")
                             :params params})
                          (let [{:keys [sql] p :params} (compile-node (first remaining))]
                            (cond
-                             (= "TRUE" sql) {:sql "TRUE" :params []}
+                             (= "TRUE" sql) true-sql
                              (= "FALSE" sql) (recur (rest remaining) sqls params)
                              :else (recur (rest remaining)
                                           (conj sqls sql)
                                           (into params p))))))
 
                      :not
-                     (let [{:keys [sql params]} (compile-node (first args))]
+                     (let [{:keys [sql params]} (compile-node (first rargs))]
                        (case sql
-                         "TRUE" {:sql "FALSE" :params []}
-                         "FALSE" {:sql "TRUE" :params []}
+                         "TRUE" false-sql
+                         "FALSE" true-sql
                          {:sql (str "(NOT (" sql "))") :params params}))
 
-                     (throw (ex-info (str "Authorization predicate cannot be compiled to SQL: " (pr-str node))
-                                     {:grafir/error :non-sql-auth-predicate
-                                      :rule node}))))
+                     (non-sql-rule! node)))
 
                  :else
                  (throw (ex-info (str "Invalid authorization predicate: " (pr-str node))
@@ -244,6 +408,57 @@
                                   :rule node}))))]
        (compile-node simplified)))))
 
+
+(defn in-rule-columns
+  "Returns the record columns used as the left operand of [:in col coll]
+   predicates in rule (after resolving named policies). Those columns need a
+   known PostgreSQL type for = ANY(?::type[])."
+  [rule policies]
+  (let [resolved (auth/resolve-rule rule policies)
+        acc (volatile! #{})]
+    (letfn [(walk
+              [node]
+              (when (vector? node)
+                (let [[op & rargs] node]
+                  (case op
+                    :in (when (and (column-ref? (first rargs)) (not (column-ref? (second rargs))))
+                          (vswap! acc conj (first rargs)))
+                    (:and :or :not) (run! walk rargs)
+                    nil))))]
+      (walk resolved)
+      @acc)))
+
+
+(defn validate-sql-rule!
+  "Validates at schema compile time that rule (after resolving named policies)
+   only uses predicates grafir-pg can compile to SQL: :role, :authenticated,
+   :ctx-fn (folded statically), :self, :=, :in (not between two columns),
+   :is-null, and the :and / :or / :not combinators. Throws for :record-fn and
+   any other predicate."
+  [rule policies]
+  (let [resolved (auth/resolve-rule rule policies)]
+    (letfn [(walk
+              [node]
+              (cond
+                (or (true? node) (false? node) (= :allow node) (= :deny node)) nil
+
+                (vector? node)
+                (let [[op & rargs] node]
+                  (case op
+                    (:role :authenticated :ctx-fn :self :is-null :=) nil
+                    :in (when (every? column-ref? rargs)
+                          (non-sql-rule! node))
+                    (:and :or :not) (run! walk rargs)
+                    (non-sql-rule! node)))
+
+                :else (non-sql-rule! node)))]
+      (walk resolved)
+      rule)))
+
+
+;; ---------------------------------------------------------------------------
+;; Columns
+;; ---------------------------------------------------------------------------
 
 (defn- normalize-column-spec
   [col-spec]
@@ -277,7 +492,7 @@
             out-ident (types/quote-ident field)]
         (if (and (= :mask on-deny) (some? auth))
           (let [{pred-sql :sql pred-params :params}
-                (compile-auth-pred auth ctx (assoc auth-opts :table-alias table-alias))]
+                (compile-auth-pred auth ctx (assoc auth-opts :table-alias table-alias :args nil))]
             {:sqls (conj sqls (str "CASE WHEN " pred-sql " THEN " col-sql " ELSE NULL END AS " out-ident))
              :params (into params pred-params)})
           {:sqls (conj sqls (str col-sql " AS " out-ident))
@@ -286,11 +501,16 @@
     columns))
 
 
+;; ---------------------------------------------------------------------------
+;; Filters and argument predicates
+;; ---------------------------------------------------------------------------
+
 (defn- normalize-filter-entry
   [filter-key filter-spec]
   (cond
     (map? filter-spec)
     {:column (or (:column filter-spec) filter-key)
+     :columns (when-let [cs (:columns filter-spec)] (vec cs))
      :op (:op filter-spec)
      :ops (when-let [ops (:ops filter-spec)] (set ops))
      :pg-type (:pg-type filter-spec)}
@@ -304,32 +524,67 @@
                      :filter filter-key}))))
 
 
+(defn filter-columns
+  "Returns the database columns a schema-declared filter entry reads."
+  [filter-key filter-spec]
+  (let [{:keys [column columns]} (normalize-filter-entry filter-key filter-spec)]
+    (if (seq columns) columns [column])))
+
+
 (defn- compile-single-filter
-  [table-alias col op val pg-type]
+  [table-alias col op val pg-type {:keys [columns col-types error-kw]
+                                   :or {error-kw :invalid-filter}}]
   (when-not (contains? supported-filter-ops op)
     (throw (ex-info (str "Unsupported filter operator: " (pr-str op))
                     {:grafir/error :invalid-filter-op
                      :op op})))
-  (let [col-sql (types/quote-qualified table-alias col)]
+  (let [col-sql (types/quote-qualified table-alias col)
+        enc #(encode-user-value pg-type % error-kw)]
     (case op
       := (if (nil? val)
            {:sql (str col-sql " IS NULL") :params []}
-           {:sql (str col-sql " = ?") :params [(maybe-encode pg-type val)]})
+           {:sql (str col-sql " = ?") :params [(enc val)]})
       :!= (if (nil? val)
             {:sql (str col-sql " IS NOT NULL") :params []}
-            {:sql (str col-sql " <> ?") :params [(maybe-encode pg-type val)]})
+            {:sql (str col-sql " <> ?") :params [(enc val)]})
       :in (do
             (when-not (sequential? val)
-              (throw (ex-info (str "Filter operator :in expects a sequence, got: " (pr-str val))
-                              {:grafir/error :invalid-filter-value
-                               :op :in})))
+              (throw (bad-user-input (str "Filter operator :in expects a list, got: " (pr-str val))
+                                     error-kw {:op :in})))
             (if (empty? val)
-              {:sql "FALSE" :params []}
+              false-sql
               {:sql (str col-sql " IN (" (str/join ", " (repeat (count val) "?")) ")")
-               :params (mapv #(maybe-encode pg-type %) val)}))
+               :params (mapv enc val)}))
+      :is-null (cond
+                 (true? val) {:sql (str col-sql " IS NULL") :params []}
+                 (false? val) {:sql (str col-sql " IS NOT NULL") :params []}
+                 (nil? val) true-sql
+                 :else (throw (bad-user-input (str "Filter operator :is-null expects a boolean, got: " (pr-str val))
+                                              error-kw {:op :is-null})))
+      :ilike-any (cond
+                   (nil? val) false-sql
+                   (not (string? val))
+                   (throw (bad-user-input (str "Filter operator :ilike-any expects a string, got: " (pr-str val))
+                                          error-kw {:op :ilike-any}))
+                   :else
+                   (let [cols (or (seq columns) [col])
+                         parts (mapv #(str (types/quote-qualified table-alias %) " ILIKE ?") cols)]
+                     {:sql (if (= 1 (count parts))
+                             (first parts)
+                             (str "(" (str/join " OR " parts) ")"))
+                      :params (mapv (fn [c]
+                                      (encode-user-value (or (get col-types c) :text) val error-kw))
+                                    cols)}))
       (:< :<= :> :>= :ilike)
-      {:sql (str col-sql " " (get op->sql op) " ?")
-       :params [(maybe-encode pg-type val)]})))
+      (if (nil? val)
+        false-sql
+        {:sql (str col-sql " " (get op->sql op) " ?")
+         :params [(enc val)]}))))
+
+
+(defn- normalize-input-key
+  [k]
+  (if (string? k) (keyword k) k))
 
 
 (defn compile-filters
@@ -338,45 +593,91 @@
   [filters-spec filter-args table-alias col-types]
   (if (empty? filter-args)
     []
-    (let [sorted-keys (sort-by name (keys filter-args))]
+    (let [filter-args (into {} (map (fn [[k v]] [(normalize-input-key k) v])) filter-args)
+          sorted-keys (sort-by name (keys filter-args))]
       (reduce
         (fn [clauses fk]
           (when-not (contains? filters-spec fk)
-            (throw (ex-info (str "Undeclared filter argument: " (pr-str fk))
-                            {:grafir/error :undeclared-filter
-                             :filter fk})))
-          (let [{:keys [column op ops pg-type]} (normalize-filter-entry fk (get filters-spec fk))
+            (throw (bad-user-input (str "Undeclared filter argument: " (pr-str fk))
+                                   :invalid-filter {:filter fk})))
+          (let [{:keys [column columns op ops pg-type]} (normalize-filter-entry fk (get filters-spec fk))
                 eff-pg-type (or pg-type (get col-types column))
-                raw-val (get filter-args fk)]
+                raw-val (get filter-args fk)
+                fopts {:columns columns :col-types col-types}]
             (cond
               ;; Explicit single operator declared on the filter spec
               (some? op)
-              (conj clauses (compile-single-filter table-alias column op raw-val eff-pg-type))
+              (conj clauses (compile-single-filter table-alias column op raw-val eff-pg-type fopts))
 
               ;; Multiple operators allowed: value may be {:op-kw val, ...}
               (and (some? ops) (map? raw-val))
               (reduce
                 (fn [acc op-kw]
-                  (when-not (contains? ops op-kw)
-                    (throw (ex-info (str "Filter operator " op-kw " not allowed on " fk)
-                                    {:grafir/error :undeclared-filter-op
-                                     :filter fk
-                                     :op op-kw})))
-                  (conj acc (compile-single-filter table-alias column op-kw (get raw-val op-kw) eff-pg-type)))
+                  (let [op-kw (normalize-input-key op-kw)]
+                    (when-not (contains? ops op-kw)
+                      (throw (bad-user-input (str "Filter operator " op-kw " not allowed on " fk)
+                                             :invalid-filter {:filter fk :op op-kw})))
+                    (conj acc (compile-single-filter table-alias column op-kw
+                                                     (or (get raw-val op-kw) (get raw-val (name op-kw)))
+                                                     eff-pg-type fopts))))
                 clauses
                 (sort-by name (keys raw-val)))
 
               ;; Multiple operators allowed with direct scalar value defaults to :=
               (and (some? ops) (contains? ops :=))
-              (conj clauses (compile-single-filter table-alias column := raw-val eff-pg-type))
+              (conj clauses (compile-single-filter table-alias column := raw-val eff-pg-type fopts))
 
               :else
-              (throw (ex-info (str "Invalid filter value for " fk)
-                              {:grafir/error :invalid-filter-value
-                               :filter fk})))))
+              (throw (bad-user-input (str "Invalid filter value for " fk)
+                                     :invalid-filter {:filter fk})))))
         []
         sorted-keys))))
 
+
+(defn normalize-arg-spec
+  "Normalizes one :pg/args entry (a column keyword or
+   {:column ... :pg-type ... :op ... :required? ...}) into a map."
+  [arg-key spec]
+  (cond
+    (keyword? spec) {:column spec :op :=}
+    (true? spec) {:column arg-key :op :=}
+    (map? spec) (assoc spec
+                       :column (or (:column spec) arg-key)
+                       :op (or (:op spec) :=))
+    :else (throw (ex-info (str "Invalid :pg/args entry for " (pr-str arg-key) ": " (pr-str spec))
+                          {:grafir/error :invalid-pg-args
+                           :arg arg-key}))))
+
+
+(defn compile-arg-predicates
+  "Compiles schema-declared :pg/args mappings against the coerced field args
+   into WHERE clauses in deterministic key order.
+
+   An argument that was not provided omits its predicate (or matches nothing
+   when the entry declares :required? true; a to-one root lookup with no
+   provided argument at all also matches nothing). An argument explicitly provided
+   as null matches nothing (FALSE), so an optional key argument never
+   degrades into an unfiltered query."
+  [args-spec args table-alias column-map col-types]
+  (reduce
+    (fn [clauses ak]
+      (let [{:keys [column op pg-type required?]} (normalize-arg-spec ak (get args-spec ak))
+            db-col (resolve-db-col column column-map)
+            eff-pg-type (or pg-type (column-pg-type col-types db-col column))
+            present? (contains? args ak)
+            v (get args ak)]
+        (cond
+          (not present?) (if required? (conj clauses false-sql) clauses)
+          (nil? v) (conj clauses false-sql)
+          :else (conj clauses (compile-single-filter table-alias db-col op v eff-pg-type
+                                                     {:error-kw :invalid-argument})))))
+    []
+    (sort-by name (keys args-spec))))
+
+
+;; ---------------------------------------------------------------------------
+;; Sorting
+;; ---------------------------------------------------------------------------
 
 (defn- normalize-sorts-spec
   [sorts-spec]
@@ -396,58 +697,106 @@
                     {:grafir/error :invalid-sort-spec}))))
 
 
+(defn- invalid-sort!
+  [msg data]
+  (throw (bad-user-input msg :invalid-sort data)))
+
+
+(defn- normalize-sort-dir
+  [dir]
+  (let [s (cond
+            (nil? dir) "asc"
+            (keyword? dir) (name dir)
+            (string? dir) dir
+            :else nil)]
+    (case (some-> s str/lower-case)
+      "asc" :asc
+      "desc" :desc
+      (invalid-sort! (str "Invalid sort direction: " (pr-str dir)) {:dir dir}))))
+
+
+(defn- normalize-sort-by
+  [by]
+  (cond
+    (keyword? by) by
+    (and (string? by) (seq by)) (keyword by)
+    :else (invalid-sort! (str "Invalid sort field: " (pr-str by)) {:sort by})))
+
+
+(defn- map-get
+  [m k]
+  (if (contains? m k) (get m k) (get m (name k))))
+
+
+(defn normalize-sort-arg
+  "Normalizes a GraphQL sort argument into {:by keyword :dir :asc|:desc}, or nil
+   when absent. Accepts {:by f :dir d} maps (string or keyword keys), [f d]
+   pairs, a one-element list of such maps, and bare field names. Field names
+   may be strings (GraphQL enum values) or keywords, and directions are
+   case-insensitive (ASC, desc, :asc). Throws BAD_USER_INPUT otherwise."
+  [sort-arg]
+  (cond
+    (nil? sort-arg) nil
+    (map? sort-arg) {:by (normalize-sort-by (map-get sort-arg :by))
+                     :dir (normalize-sort-dir (map-get sort-arg :dir))}
+    (and (sequential? sort-arg) (= 1 (count sort-arg)) (map? (first sort-arg)))
+    (normalize-sort-arg (first sort-arg))
+    (and (sequential? sort-arg) (<= 1 (count sort-arg) 2))
+    {:by (normalize-sort-by (first sort-arg))
+     :dir (normalize-sort-dir (second sort-arg))}
+    (or (keyword? sort-arg) (string? sort-arg)) {:by (normalize-sort-by sort-arg) :dir :asc}
+    :else (invalid-sort! (str "Invalid sort argument: " (pr-str sort-arg)) {:sort sort-arg})))
+
+
+(defn lookup-sort-spec
+  "Returns [allowlist-key spec] for a normalized sort field in sorts-spec,
+   matching exactly first and then case-insensitively, or nil."
+  [sorts-spec by]
+  (let [allowed (normalize-sorts-spec sorts-spec)]
+    (if-let [spec (get allowed by)]
+      [by spec]
+      (let [lname (str/lower-case (name by))]
+        (first (filter (fn [[k _]] (= lname (str/lower-case (name k))))
+                       (sort-by (comp name key) allowed)))))))
+
+
 (defn resolve-sort
-  "Validates and resolves the active sort specification {:column :dir :pg-type}
+  "Validates and resolves the active sort specification {:by :column :dir :pg-type}
    against sorts-spec and pk."
   [sorts-spec sort-arg pk col-types]
-  (let [allowed (normalize-sorts-spec sorts-spec)]
-    (if (nil? sort-arg)
-      {:by pk
-       :column pk
-       :dir :asc
-       :pg-type (get col-types pk)}
-      (let [{:keys [by dir]} (cond
-                               (map? sort-arg) {:by (:by sort-arg)
-                                                :dir (or (:dir sort-arg) :asc)}
-                               (vector? sort-arg) {:by (first sort-arg)
-                                                   :dir (or (second sort-arg) :asc)}
-                               (keyword? sort-arg) {:by sort-arg :dir :asc}
-                               :else (throw (ex-info (str "Invalid sort argument: " (pr-str sort-arg))
-                                                     {:grafir/error :invalid-sort
-                                                      :sort sort-arg})))
-            spec (get allowed by)]
-        (when-not spec
-          (throw (ex-info (str "Sort column is not in allowlist: " (pr-str by))
-                          {:grafir/error :invalid-sort
-                           :sort by})))
-        (when-not (contains? #{:asc :desc} dir)
-          (throw (ex-info (str "Invalid sort direction: " (pr-str dir))
-                          {:grafir/error :invalid-sort
-                           :dir dir})))
-        (let [col (:column spec)]
-          {:by by
-           :column col
-           :dir dir
-           :pg-type (or (:pg-type spec) (get col-types col))})))))
+  (if-let [{:keys [by dir]} (normalize-sort-arg sort-arg)]
+    (let [[k spec] (lookup-sort-spec sorts-spec by)]
+      (when-not spec
+        (invalid-sort! (str "Sort column is not in allowlist: " (pr-str by)) {:sort by}))
+      (let [col (:column spec)]
+        {:by k
+         :column col
+         :dir dir
+         :pg-type (or (:pg-type spec) (get col-types col))}))
+    {:by pk
+     :column pk
+     :dir :asc
+     :pg-type (get col-types pk)}))
 
 
 (defn- compile-order-by
   [{:keys [column dir]} pk table-alias]
-  (let [dir-sql (if (= :desc dir) "DESC" "ASC")
-        primary (str (types/quote-qualified table-alias column) " " dir-sql)]
+  (let [dir-sql (if (= :desc dir) "DESC" "ASC")]
     (if (= column pk)
-      primary
-      (str primary ", " (types/quote-qualified table-alias pk) " ASC"))))
+      (str (types/quote-qualified table-alias pk) " " dir-sql)
+      (str (types/quote-qualified table-alias column) " " dir-sql " NULLS LAST, "
+           (types/quote-qualified table-alias pk) " ASC"))))
 
 
 (defn- compile-cursor-predicate
+  "Compiles the keyset predicate for rows after cursor under the ordering
+   emitted by compile-order-by (sort column NULLS LAST, then pk ASC)."
   [cursor sort-info pk pk-type table-alias]
   (let [decoded (if (string? cursor) (decode-cursor cursor) cursor)
-        _ (when-not (and (map? decoded) (contains? decoded :pk))
-            (throw (ex-info "Cursor must contain :pk"
-                            {:grafir/error :invalid-cursor})))
+        _ (when-not (and (map? decoded) (some? (:pk decoded)))
+            (throw (bad-user-input "Cursor must contain :pk" :invalid-cursor {})))
         pk-col-sql (types/quote-qualified table-alias pk)
-        pk-val (maybe-encode pk-type (:pk decoded))
+        pk-val (encode-user-value pk-type (:pk decoded) :invalid-cursor)
         {:keys [column dir pg-type]} sort-info
         cmp (if (= :desc dir) "<" ">")]
     (if (= column pk)
@@ -455,13 +804,22 @@
        :params [pk-val]}
       (do
         (when-not (contains? decoded :v)
-          (throw (ex-info "Cursor must contain :v for non-PK sort"
-                          {:grafir/error :invalid-cursor})))
+          (throw (bad-user-input "Cursor must contain :v for non-PK sort" :invalid-cursor {})))
         (let [sort-col-sql (types/quote-qualified table-alias column)
-              sort-val (maybe-encode pg-type (:v decoded))]
-          {:sql (str "(" sort-col-sql " " cmp " ? OR (" sort-col-sql " = ? AND " pk-col-sql " > ?))")
-           :params [sort-val sort-val pk-val]})))))
+              raw-v (:v decoded)]
+          (if (nil? raw-v)
+            ;; Inside the trailing NULL group only the pk tiebreaker advances.
+            {:sql (str "(" sort-col-sql " IS NULL AND " pk-col-sql " > ?)")
+             :params [pk-val]}
+            (let [sort-val (encode-user-value pg-type raw-v :invalid-cursor)]
+              {:sql (str "(" sort-col-sql " " cmp " ? OR (" sort-col-sql " = ? AND " pk-col-sql " > ?)"
+                         " OR " sort-col-sql " IS NULL)")
+               :params [sort-val sort-val pk-val]})))))))
 
+
+;; ---------------------------------------------------------------------------
+;; Limits and pagination modes
+;; ---------------------------------------------------------------------------
 
 (defn- compute-effective-limit
   [requested-limit field-max cardinality]
@@ -474,21 +832,51 @@
       cap
       (do
         (when-not (and (int? requested-limit) (not (neg? requested-limit)))
-          (throw (ex-info (str "Invalid limit argument: " (pr-str requested-limit))
-                          {:grafir/error :invalid-limit
-                           :limit requested-limit})))
+          (throw (bad-user-input (str "Invalid limit argument: " (pr-str requested-limit))
+                                 :invalid-limit {:limit requested-limit})))
         (min requested-limit cap)))))
 
 
 (defn- validate-offset!
-  [offset]
+  [offset max-offset]
   (when (some? offset)
     (when-not (and (int? offset) (not (neg? offset)))
-      (throw (ex-info (str "Invalid offset argument: " (pr-str offset))
-                      {:grafir/error :invalid-offset
-                       :offset offset})))
+      (throw (bad-user-input (str "Invalid offset argument: " (pr-str offset))
+                             :invalid-offset {:offset offset})))
+    (let [max-offset (or max-offset default-max-offset)]
+      (when (> (long offset) (long max-offset))
+        (throw (bad-user-input (str "Offset " offset " exceeds the maximum of " max-offset)
+                               :offset-limit-exceeded {:offset offset :max-offset max-offset}))))
     offset))
 
+
+(defn pagination-modes
+  "Normalizes a :pg/pagination declaration (:cursor, :offset, :both, a
+   collection of those, or nil for both) into a set of allowed modes."
+  [pagination]
+  (let [modes (cond
+                (nil? pagination) #{:offset :cursor}
+                (coll? pagination) (set pagination)
+                :else #{pagination})]
+    (if (contains? modes :both)
+      (-> modes (disj :both) (conj :offset :cursor))
+      modes)))
+
+
+(defn- check-pagination-mode!
+  [pagination cursor offset]
+  (let [modes (pagination-modes pagination)]
+    (when (and (some? cursor) (not (contains? modes :cursor)))
+      (throw (bad-user-input "Cursor pagination is not enabled for this field"
+                             :pagination-mode-violation {:mode :cursor})))
+    (when (and (some? offset) (not (contains? modes :offset)))
+      (throw (bad-user-input "Offset pagination is not enabled for this field"
+                             :pagination-mode-violation {:mode :offset})))))
+
+
+;; ---------------------------------------------------------------------------
+;; Query assembly
+;; ---------------------------------------------------------------------------
 
 (defn- build-col-types
   [columns pk pk-type extra-col-types]
@@ -503,45 +891,97 @@
 
 
 (defn- build-column-map
-  [columns]
-  (reduce (fn [m raw-col]
-            (let [{:keys [field column]} (normalize-column-spec raw-col)]
-              (assoc m field column)))
-          {}
-          columns))
+  [columns extra-column-map]
+  (merge (reduce (fn [m raw-col]
+                   (let [{:keys [field column]} (normalize-column-spec raw-col)]
+                     (assoc m field column)))
+                 {}
+                 columns)
+         extra-column-map))
 
 
-(defn compile-root-select
-  "Compiles a root PostgreSQL SELECT query into a parameterized [sql & params]
-   vector. Operates 100% offline with zero database connection."
-  [{:keys [table pk pk-type columns row-authz ctx policies
-           filters-spec filter sorts-spec sort cursor
-           limit field-max offset cardinality col-types]}]
-  (let [pk (or pk :id)
-        table-alias :_t
-        all-col-types (build-col-types columns pk pk-type col-types)
-        column-map (build-column-map columns)
+(def cursor-value-key
+  "Output alias of the sort-column helper value selected for connection cursors."
+  :_grafir_cursor_v)
+
+
+(def cursor-pk-key
+  "Output alias of the primary-key helper value selected for connection cursors."
+  :_grafir_cursor_pk)
+
+
+(defn- arg-clauses
+  "Compiles :pg/args predicates. A to-one root lookup whose :pg/args emitted no
+   predicate at all (every mapped argument omitted) matches nothing, so it
+   never returns an arbitrary first row."
+  [arg-specs args table-alias column-map col-types root-one?]
+  (let [clauses (compile-arg-predicates arg-specs args table-alias column-map col-types)]
+    (if (and root-one? (empty? clauses))
+      [false-sql]
+      clauses)))
+
+
+(defn- prepare-query
+  "Shared assembly for root and child queries. Returns the SELECT list, WHERE
+   clauses (beyond any relation link), ORDER BY, and LIMIT/OFFSET params."
+  [{:keys [pk pk-type columns row-authz ctx policies args arg-specs child?
+           filters-spec filter sorts-spec sort cursor pagination max-offset
+           limit field-max offset cardinality col-types column-map connection?]}
+   table-alias]
+  (let [all-col-types (build-col-types columns pk pk-type col-types)
+        column-map (build-column-map columns column-map)
         auth-opts {:policies policies
                    :table-alias table-alias
                    :column-map column-map
-                   :col-types all-col-types}
+                   :col-types all-col-types
+                   :args args}
         {select-sqls :sqls select-params :params}
         (compile-select-columns columns table-alias ctx auth-opts)
         sort-info (resolve-sort sorts-spec sort pk all-col-types)
+        select-sqls (if connection?
+                      (conj select-sqls
+                            (str (types/quote-qualified table-alias (:column sort-info))
+                                 " AS " (types/quote-ident cursor-value-key))
+                            (str (types/quote-qualified table-alias pk)
+                                 " AS " (types/quote-ident cursor-pk-key)))
+                      select-sqls)
         order-sql (compile-order-by sort-info pk table-alias)
-        eff-limit (compute-effective-limit limit field-max cardinality)
-        _ (validate-offset! offset)
+        _ (check-pagination-mode! pagination cursor offset)
+        eff-limit (compute-effective-limit limit field-max (if connection? :many cardinality))
+        _ (validate-offset! offset max-offset)
         where-clauses (cond-> []
                         (some? row-authz)
                         (conj (compile-auth-pred row-authz ctx auth-opts))
+
+                        (seq arg-specs)
+                        (into (arg-clauses arg-specs args table-alias column-map all-col-types
+                                           (and (not child?) (not connection?) (= :one cardinality))))
 
                         (seq filter)
                         (into (compile-filters filters-spec filter table-alias all-col-types))
 
                         (some? cursor)
-                        (conj (compile-cursor-predicate cursor sort-info pk (or pk-type (get all-col-types pk)) table-alias)))
-        where-sqls (mapv :sql where-clauses)
-        where-params (into [] (mapcat :params) where-clauses)
+                        (conj (compile-cursor-predicate cursor sort-info pk (or pk-type (get all-col-types pk)) table-alias)))]
+    {:select-sqls select-sqls
+     :select-params select-params
+     :where-sqls (mapv :sql where-clauses)
+     :where-params (into [] (mapcat :params) where-clauses)
+     :order-sql order-sql
+     :sort-info sort-info
+     :fetch-limit (if connection? (inc (long eff-limit)) eff-limit)
+     :page-size eff-limit
+     :col-types all-col-types}))
+
+
+(defn compile-root-select*
+  "Like compile-root-select, but returns {:sql-vec [sql & params] :sort-info
+   ... :page-size n :col-types ...} for planners that need the resolved sort
+   and page size (for example connection cursors)."
+  [{:keys [table offset] :as spec}]
+  (let [pk (or (:pk spec) :id)
+        table-alias :_t
+        {:keys [select-sqls select-params where-sqls where-params order-sql fetch-limit] :as q}
+        (prepare-query (assoc spec :pk pk) table-alias)
         sql (str "SELECT " (str/join ", " select-sqls)
                  " FROM " (types/quote-table table) " AS " (types/quote-ident table-alias)
                  (when (seq where-sqls)
@@ -550,43 +990,35 @@
                  " LIMIT ?"
                  (when (some? offset) " OFFSET ?"))
         params (cond-> (into (vec select-params) where-params)
-                 true (conj eff-limit)
+                 true (conj fetch-limit)
                  (some? offset) (conj offset))]
-    (into [sql] params)))
+    (assoc (select-keys q [:sort-info :page-size :col-types])
+           :sql-vec (into [sql] params))))
 
 
-(defn compile-child-batch-select
-  "Compiles a per-level child batch PostgreSQL query with per-parent Top-N
-   using unnest(?::<type>[]) WITH ORDINALITY CROSS JOIN LATERAL.
+(defn compile-root-select
+  "Compiles a root PostgreSQL SELECT query into a parameterized [sql & params]
+   vector. Operates 100% offline with zero database connection."
+  [spec]
+  (:sql-vec (compile-root-select* spec)))
 
-   Supports direct FK relations (:fk) and many-to-many join-table traversals
-   (:join {:through ... :parent-col ... :child-col ... :child-pk ...}).
-   Operates 100% offline with zero database connection."
-  [{:keys [table pk pk-type columns fk join parent-key-type parent-keys
-           row-authz ctx policies filters-spec filter sorts-spec sort cursor
-           limit field-max offset cardinality col-types]}]
+
+(defn compile-child-batch-select*
+  "Like compile-child-batch-select, but returns {:sql-vec ... :sort-info ...
+   :page-size n :col-types ...}."
+  [{:keys [table fk join parent-key-type parent-keys offset] :as spec}]
   (when-not (or fk join)
     (throw (ex-info "Child batch query requires either :fk or :join"
                     {:grafir/error :missing-relation-spec})))
   (when-not parent-key-type
     (throw (ex-info "Child batch query requires :parent-key-type"
                     {:grafir/error :missing-parent-key-type})))
-  (let [pk (or pk :id)
+  (let [pk (or (:pk spec) :id)
         table-alias :_t
         join-alias :_j
         key-type-sql (types/pg-type-sql parent-key-type)
-        all-col-types (build-col-types columns pk pk-type col-types)
-        column-map (build-column-map columns)
-        auth-opts {:policies policies
-                   :table-alias table-alias
-                   :column-map column-map
-                   :col-types all-col-types}
-        {select-sqls :sqls select-params :params}
-        (compile-select-columns columns table-alias ctx auth-opts)
-        sort-info (resolve-sort sorts-spec sort pk all-col-types)
-        order-sql (compile-order-by sort-info pk table-alias)
-        eff-limit (compute-effective-limit limit field-max cardinality)
-        _ (validate-offset! offset)
+        {:keys [select-sqls select-params where-sqls where-params order-sql fetch-limit] :as q}
+        (prepare-query (assoc spec :pk pk :child? true) table-alias)
         from-sql (if join
                    (let [{:keys [through parent-col child-col child-pk]} join
                          _ (when-not (and through parent-col child-col)
@@ -599,22 +1031,9 @@
                           " ON " (types/quote-qualified table-alias target-pk)
                           " = " (types/quote-qualified join-alias child-col)))
                    (str (types/quote-table table) " AS " (types/quote-ident table-alias)))
-        link-clause (if join
-                      {:sql (str (types/quote-qualified join-alias (:parent-col join)) " = \"_p\".\"_k\"")
-                       :params []}
-                      {:sql (str (types/quote-qualified table-alias fk) " = \"_p\".\"_k\"")
-                       :params []})
-        where-clauses (cond-> [link-clause]
-                        (some? row-authz)
-                        (conj (compile-auth-pred row-authz ctx auth-opts))
-
-                        (seq filter)
-                        (into (compile-filters filters-spec filter table-alias all-col-types))
-
-                        (some? cursor)
-                        (conj (compile-cursor-predicate cursor sort-info pk (or pk-type (get all-col-types pk)) table-alias)))
-        where-sqls (mapv :sql where-clauses)
-        where-params (into [] (mapcat :params) where-clauses)
+        link-sql (if join
+                   (str (types/quote-qualified join-alias (:parent-col join)) " = \"_p\".\"_k\"")
+                   (str (types/quote-qualified table-alias fk) " = \"_p\".\"_k\""))
         keys-param (if (some? parent-keys)
                      (types/pg-array parent-key-type parent-keys)
                      :$parent-keys)
@@ -623,7 +1042,7 @@
                  " CROSS JOIN LATERAL ("
                  "SELECT " (str/join ", " select-sqls)
                  " FROM " from-sql
-                 " WHERE " (str/join " AND " where-sqls)
+                 " WHERE " (str/join " AND " (into [link-sql] where-sqls))
                  " ORDER BY " order-sql
                  " LIMIT ?"
                  (when (some? offset) " OFFSET ?")
@@ -632,6 +1051,18 @@
         params (cond-> [keys-param]
                  true (into select-params)
                  true (into where-params)
-                 true (conj eff-limit)
+                 true (conj fetch-limit)
                  (some? offset) (conj offset))]
-    (into [sql] params)))
+    (assoc (select-keys q [:sort-info :page-size :col-types])
+           :sql-vec (into [sql] params))))
+
+
+(defn compile-child-batch-select
+  "Compiles a per-level child batch PostgreSQL query with per-parent Top-N
+   using unnest(?::<type>[]) WITH ORDINALITY CROSS JOIN LATERAL.
+
+   Supports direct FK relations (:fk) and many-to-many join-table traversals
+   (:join {:through ... :parent-col ... :child-col ... :child-pk ...}).
+   Operates 100% offline with zero database connection."
+  [spec]
+  (:sql-vec (compile-child-batch-select* spec)))

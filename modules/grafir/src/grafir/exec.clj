@@ -250,6 +250,18 @@
       (get parent-val (name field-kw)))))
 
 
+(defn- lookup-field-value
+  "Reads a plain field value from parent-val, delegating to the field's
+   adapter when it implements grafir.adapter/FieldValueAdapter."
+  [ectx field-def parent-type field-kw parent-val]
+  (if-let [adp (when field-def (get (:field-readers ectx) (:adapter field-def)))]
+    (adapter/read-field-value adp {:field-name field-kw
+                                   :field-def field-def
+                                   :parent-type parent-type}
+                              parent-val)
+    (default-field-lookup parent-val field-kw)))
+
+
 (defn- lookup-schema-field-def
   [all-types concrete-type-kw sf]
   (or (get-in all-types [concrete-type-kw :fields (:field-name sf)])
@@ -486,10 +498,11 @@
       ;; Default map property lookup
       :else
       (reduce
-        (fn [acc [inst-idx sf _ fpath _ parent-val]]
+        (fn [acc [inst-idx sf fdef fpath concrete-type parent-val]]
           (assoc acc inst-idx
                  (try
-                   {:ok? true :value (check-list-max! sf fpath (default-field-lookup parent-val field-name))}
+                   {:ok? true :value (check-list-max! sf fpath (lookup-field-value ectx fdef concrete-type
+                                                                                   field-name parent-val))}
                    (catch Exception t
                      {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
         {}
@@ -908,6 +921,44 @@
       root-shape-fields)))
 
 
+(defn- run-read-operation
+  "Runs f (a function of ectx) for a read operation, wrapped by every adapter
+   that has steps in the plan and implements grafir.adapter/OperationAdapter
+   (in adapter key order). Overrides returned through each wrapper's thunk are
+   merged into the adapter context."
+  [ectx plan f]
+  (let [{:keys [schema ctx adapter-ctx deadline-ns]} ectx
+        step-counts (frequencies (keep :step/adapter (:plan/steps plan)))
+        wrappers (->> step-counts
+                      (sort-by (comp str key))
+                      (keep (fn [[ak n]]
+                              (let [adp (adapter/get-adapter schema ak)]
+                                (when (and adp (adapter/operation-adapter? adp))
+                                  [adp n])))))
+        base (fn [overrides]
+               (f (cond-> ectx
+                    (map? overrides) (update :adapter-ctx merge overrides))))
+        wrapped (reduce
+                  (fn [inner [adp n]]
+                    (fn [overrides]
+                      (let [remaining (remaining-timeout-ms deadline-ns)
+                            exec-ctx (cond-> (merge ctx adapter-ctx overrides)
+                                       (some? remaining) (assoc :timeout-ms remaining))
+                            result (volatile! ::not-called)]
+                        (adapter/wrap-operation adp exec-ctx {:operation :query :step-count n}
+                                                (fn
+                                                  ([] (vreset! result (inner overrides)))
+                                                  ([more]
+                                                   (vreset! result (inner (merge overrides more))))))
+                        (when (= ::not-called @result)
+                          (throw (ex-info "OperationAdapter/wrap-operation did not call its thunk"
+                                          {:grafir/error-kind :wrap-operation})))
+                        @result)))
+                  base
+                  wrappers)]
+    (wrapped nil)))
+
+
 ;; ---------------------------------------------------------------------------
 ;; Static Root Denial Shaping
 ;; ---------------------------------------------------------------------------
@@ -1120,6 +1171,9 @@
                    :on-event on-event
                    :on-error on-error
                    :wrap-mutation wrap-mutation
+                   :field-readers (into {}
+                                        (filter (fn [[_ a]] (adapter/field-value-adapter? a)))
+                                        (:adapters compiled-schema))
                    :field-errors field-errors
                    :deny-codes deny-codes}
              root-denied? (= :denied (get-in p [:plan/auth :status]))
@@ -1135,13 +1189,16 @@
                        {:children (execute-mutations-serially ectx root-type root-fields)}
 
                        :else
-                       (let [root-map (execute-instances-level-by-level
-                                        ectx
-                                        [{:id 0
-                                          :parent-val nil
-                                          :concrete-type root-type
-                                          :path []
-                                          :shape-fields root-fields}])]
+                       (let [root-map (run-read-operation
+                                        ectx p
+                                        (fn [op-ectx]
+                                          (execute-instances-level-by-level
+                                            op-ectx
+                                            [{:id 0
+                                              :parent-val nil
+                                              :concrete-type root-type
+                                              :path []
+                                              :shape-fields root-fields}])))]
                          {:children (get root-map 0 [])}))
                      _ (check-deadline! deadline-ns)
                      st0 (now-ns)

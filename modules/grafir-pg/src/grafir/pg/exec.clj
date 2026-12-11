@@ -7,6 +7,7 @@
    statement timeouts, decodes typed rows, and masks low-level SQLException /
    PSQLException details."
   (:require
+    [grafir.pg.sql :as pg-sql]
     [grafir.pg.types :as types]
     [next.jdbc :as jdbc]
     [next.jdbc.result-set :as rs])
@@ -17,12 +18,19 @@
 
 
 (defn mask-db-error!
-  "Throws a masked ex-info for database failures without leaking table names,
-   constraint names, SQL text, or driver internals."
-  []
-  (throw (ex-info "Database query failed"
-                  {:grafir/error-kind :database
-                   :grafir/public? false})))
+  "Throws a masked ex-info for a database failure. The GraphQL response never
+   sees table names, constraint names, SQL text, or driver internals, while
+   the original SQLException stays attached as the cause (with its SQLState in
+   ex-data) so the :on-error hook can observe it."
+  ([]
+   (mask-db-error! nil))
+  ([^SQLException e]
+   (throw (ex-info "Database query failed"
+                   (cond-> {:grafir/error :db-error
+                            :grafir/error-kind :database
+                            :grafir/public? false}
+                     (some? e) (assoc :sql-state (.getSQLState e)))
+                   e))))
 
 
 (defn- validate-timeout-ms!
@@ -35,16 +43,17 @@
     (long timeout-ms)))
 
 
-(defn- apply-local-statement-timeout!
-  [^Connection conn timeout-ms]
-  (when (and (some? timeout-ms) (not (.getAutoCommit conn)))
-    (jdbc/execute! conn [(str "SET LOCAL statement_timeout = " (long timeout-ms))])))
+(def owned-tx-key
+  "exec-ctx key marking a :pg/tx opened by grafir-pg itself (for example a
+   consistent read snapshot) whose statement_timeout was already set once."
+  :grafir.pg/owned-tx?)
 
 
 (defn with-consistent-read
   "Executes (f tx) inside a PostgreSQL REPEATABLE READ READ ONLY transaction
    snapshot on datasource. Propagates optional :timeout-ms via SET LOCAL
-   statement_timeout. Masks SQLException / PSQLException failures."
+   statement_timeout (scoped to the transaction). Masks SQLException /
+   PSQLException failures, keeping the original exception as the cause."
   ([datasource f]
    (with-consistent-read datasource nil f))
   ([datasource opts f]
@@ -55,25 +64,75 @@
                               (when (some? timeout-ms)
                                 (jdbc/execute! tx [(str "SET LOCAL statement_timeout = " timeout-ms)]))
                               (f tx))
-       (catch SQLException _
-         (mask-db-error!))))))
+       (catch SQLException e
+         (mask-db-error! e))))))
+
+
+(defn- jdbc-opts
+  [timeout-ms]
+  (cond-> {:builder-fn rs/as-unqualified-maps}
+    (some? timeout-ms)
+    (assoc :timeout (max 1 (long (Math/ceil (/ (double timeout-ms) 1000.0)))))))
+
+
+(defn- run-statement
+  [^Connection conn sql-vec timeout-ms]
+  (let [sql (first sql-vec)
+        bound-params (mapv #(types/bind-jdbc-param conn %) (rest sql-vec))]
+    (jdbc/execute! conn (into [sql] bound-params) (jdbc-opts timeout-ms))))
+
+
+(defn- run-with-scoped-timeout
+  "Runs sql-vec on a caller-owned open transaction with statement_timeout set
+   to timeout-ms for this statement only: the previous transaction-local
+   value is restored afterwards, so the caller's later statements in the same
+   transaction never inherit grafir's budget."
+  [^Connection conn sql-vec timeout-ms]
+  (let [previous (:v (jdbc/execute-one! conn ["SELECT current_setting('statement_timeout') AS v"]
+                                        {:builder-fn rs/as-unqualified-maps}))]
+    (jdbc/execute-one! conn ["SELECT set_config('statement_timeout', ?, true)" (str (long timeout-ms))])
+    (try
+      (run-statement conn sql-vec timeout-ms)
+      (finally
+        (try
+          (jdbc/execute-one! conn ["SELECT set_config('statement_timeout', ?, true)" (str previous)])
+          (catch SQLException _
+            ;; The transaction is already aborted: its local settings end with it.
+            nil))))))
 
 
 (defn- run-on-connection
-  [^Connection conn sql-vec timeout-ms]
-  (let [sql (first sql-vec)
-        bound-params (mapv #(types/bind-jdbc-param conn %) (rest sql-vec))
-        jdbc-opts (cond-> {:builder-fn rs/as-unqualified-maps}
-                    (some? timeout-ms)
-                    (assoc :timeout (max 1 (long (Math/ceil (/ (double timeout-ms) 1000.0))))))]
-    (apply-local-statement-timeout! conn timeout-ms)
-    (jdbc/execute! conn (into [sql] bound-params) jdbc-opts)))
+  [^Connection conn sql-vec timeout-ms owned-tx?]
+  (cond
+    (or (nil? timeout-ms) owned-tx?)
+    (run-statement conn sql-vec timeout-ms)
+
+    (not (.getAutoCommit conn))
+    (run-with-scoped-timeout conn sql-vec timeout-ms)
+
+    :else
+    ;; A caller-supplied autocommit connection: SET LOCAL would not apply
+    ;; outside a transaction, so rely on the JDBC statement timeout.
+    (run-statement conn sql-vec timeout-ms)))
+
+
+(defn- run-on-datasource
+  [datasource sql-vec timeout-ms]
+  (if (nil? timeout-ms)
+    (with-open [conn (jdbc/get-connection datasource)]
+      (run-statement conn sql-vec nil))
+    ;; A short transaction scopes SET LOCAL statement_timeout to this
+    ;; statement, so the pooled connection never keeps the setting.
+    (jdbc/with-transaction [tx datasource]
+                           (jdbc/execute! tx [(str "SET LOCAL statement_timeout = " (long timeout-ms))])
+                           (run-statement tx sql-vec timeout-ms))))
 
 
 (defn execute-sql
   "Executes a parameterized [sql & params] vector against connectable (either an
    existing java.sql.Connection such as :pg/tx or a DataSource).
-   Masks SQLException / PSQLException into a safe ex-info."
+   Masks SQLException / PSQLException into a safe ex-info whose cause is the
+   original exception."
   ([connectable sql-vec]
    (execute-sql connectable sql-vec nil))
   ([connectable sql-vec opts]
@@ -83,11 +142,10 @@
    (let [timeout-ms (validate-timeout-ms! (:timeout-ms opts))]
      (try
        (if (instance? Connection connectable)
-         (run-on-connection connectable sql-vec timeout-ms)
-         (with-open [conn (jdbc/get-connection connectable)]
-           (run-on-connection conn sql-vec timeout-ms)))
-       (catch SQLException _
-         (mask-db-error!))))))
+         (run-on-connection connectable sql-vec timeout-ms (true? (:owned-tx? opts)))
+         (run-on-datasource connectable sql-vec timeout-ms))
+       (catch SQLException e
+         (mask-db-error! e))))))
 
 
 (defn- dedupe-parent-keys
@@ -113,16 +171,41 @@
           sql-vec)))
 
 
+(defn- strip-cursor-keys
+  [row]
+  (dissoc row pg-sql/cursor-value-key pg-sql/cursor-pk-key))
+
+
+(defn build-connection
+  "Builds a Relay-style connection value from rows fetched with LIMIT n + 1:
+   the first n rows become edges (each with an opaque cursor over the active
+   sort value and primary key) and pageInfo reports whether more rows exist."
+  [rows {:keys [page-size has-previous?]}]
+  (let [n (long page-size)
+        page (take n rows)
+        edges (mapv (fn [row]
+                      {:node (strip-cursor-keys row)
+                       :cursor (pg-sql/encode-cursor {:v (get row pg-sql/cursor-value-key)
+                                                      :pk (get row pg-sql/cursor-pk-key)})})
+                    page)]
+    {:edges edges
+     :pageInfo {:hasNextPage (> (count rows) n)
+                :hasPreviousPage (boolean has-previous?)
+                :startCursor (:cursor (first edges))
+                :endCursor (:cursor (peek edges))}}))
+
+
 (defn execute-step
   "Executes a planned :pg/root-select or :pg/batch-select step.
 
    Uses (:pg/tx exec-ctx) when present so post-mutation selection sets observe
-   uncommitted writes atomically; otherwise uses (:pg/datasource exec-ctx) or
-   (:datasource exec-ctx).
+   uncommitted writes atomically (and consistent read snapshots span every
+   level); otherwise uses (:pg/datasource exec-ctx) or (:datasource exec-ctx).
 
    Returns decoded typed rows for :pg/root-select (single map if :cardinality
    is :one), or a map {parent-key [child-rows...]} (or {parent-key child-row}
-   for :one) for :pg/batch-select."
+   for :one) for :pg/batch-select. A connection step (:pg/connection) returns
+   a connection value ({:edges [...] :pageInfo {...}}) in place of the rows."
   [exec-ctx step parent-rows]
   (let [connectable (or (:pg/tx exec-ctx)
                         (:pg/datasource exec-ctx)
@@ -130,15 +213,20 @@
         timeout-ms (or (:timeout-ms exec-ctx)
                        (:pg/timeout-ms exec-ctx)
                        (:timeout-ms step))
+        sql-opts {:timeout-ms timeout-ms
+                  :owned-tx? (and (some? (:pg/tx exec-ctx))
+                                  (true? (get exec-ctx owned-tx-key)))}
         field-types (or (:pg/field-types step) {})
-        cardinality (or (:pg/cardinality step) :many)]
+        cardinality (or (:pg/cardinality step) :many)
+        connection (:pg/connection step)]
     (case (:step/kind step)
       :pg/root-select
-      (let [raw-rows (execute-sql connectable (:pg/sql step) {:timeout-ms timeout-ms})
+      (let [raw-rows (execute-sql connectable (:pg/sql step) sql-opts)
             decoded (mapv #(types/decode-row % field-types) raw-rows)]
-        (if (= :one cardinality)
-          (first decoded)
-          decoded))
+        (cond
+          (some? connection) (build-connection decoded connection)
+          (= :one cardinality) (first decoded)
+          :else decoded))
 
       :pg/batch-select
       (let [key-field (or (:pg/parent-key-field step) :id)
@@ -147,7 +235,7 @@
         (if (empty? parent-keys)
           {}
           (let [sql-vec (bind-parent-keys (:pg/sql step) key-type parent-keys)
-                raw-rows (execute-sql connectable sql-vec {:timeout-ms timeout-ms})
+                raw-rows (execute-sql connectable sql-vec sql-opts)
                 decode-map (assoc field-types :_grafir_parent_key key-type)
                 decoded-rows (mapv #(types/decode-row % decode-map) raw-rows)
                 grouped (reduce (fn [acc row]
@@ -156,8 +244,14 @@
                                     (update acc pk (fnil conj []) clean-row)))
                                 {}
                                 decoded-rows)]
-            (if (= :one cardinality)
+            (cond
+              (some? connection)
+              (into {} (map (fn [pk] [pk (build-connection (get grouped pk []) connection)])) parent-keys)
+
+              (= :one cardinality)
               (into {} (map (fn [pk] [pk (first (get grouped pk))])) parent-keys)
+
+              :else
               (into {} (map (fn [pk] [pk (get grouped pk [])])) parent-keys)))))
 
       (throw (ex-info (str "Unsupported grafir-pg step kind: " (pr-str (:step/kind step)))

@@ -335,8 +335,11 @@
     (is false "Expected masked database exception")
     (catch clojure.lang.ExceptionInfo e
       (is (= "Database query failed" (ex-message e)))
-      (is (= {:grafir/error-kind :database
-              :grafir/public? false}
+      (is (= {:grafir/error :db-error
+              :grafir/error-kind :database
+              :grafir/public? false
+              :sql-state "42P01"}
              (ex-data e)))
       (is (not (str/includes? (ex-message e) "nonexistent_secret_table_xyz")))
-      (is (nil? (ex-cause e))))))
+      ;; The original SQLException stays attached for server-side observability.
+      (is (instance? java.sql.SQLException (ex-cause e))))))

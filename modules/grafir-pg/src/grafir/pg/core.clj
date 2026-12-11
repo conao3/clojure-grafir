@@ -7,7 +7,16 @@
 
 
 (defn adapter
-  "Creates a PostgreSQL DataSourceAdapter for registration under :adapters {:pg ...}."
+  "Creates a PostgreSQL DataSourceAdapter for registration under :adapters {:pg ...}.
+
+   Options:
+   - :pg/datasource        javax.sql.DataSource (or :datasource)
+   - :pg/consistent-read?  run multi-step read operations in one REPEATABLE
+                           READ READ ONLY snapshot (overridable per request
+                           through :adapter-ctx)
+   - :max-offset           default maximum :offset argument (10000)
+   - :type-mappers         custom PostgreSQL types:
+                           {kw {:sql \"name\" :encode f :decode f :to-string f :graphql kw}}"
   ([]
    (pg-adapter/make-adapter))
   ([opts]

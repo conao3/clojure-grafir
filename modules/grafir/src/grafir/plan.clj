@@ -277,7 +277,8 @@
    :field-name field-name
    :field-def field-def
    :parent-type-def (get all-types parent-type-kw)
-   :target-type-def (get all-types (schema/unwrap-type (:type field-def)))})
+   :target-type-def (get all-types (schema/unwrap-type (:type field-def)))
+   :all-types all-types})
 
 
 (defn- adapter-step-kind
@@ -446,7 +447,10 @@
                   (let [field-ir (assoc field-def
                                         :target-type target-type-def
                                         :parent-type-def parent-type-def)
-                        auth-meta {:masked-fields (masked-fields target-type-def)}]
+                        auth-meta {:masked-fields (masked-fields target-type-def)
+                                   :ctx ctx
+                                   :policies (:policies schema)
+                                   :all-types all-types}]
                     (adapter/invoke-validate-plan-field schema (:adapter field-def) field-ir args auth-meta)))
               ;; Allocate step id before recursing so child steps can depend on us
               emit-step? (and (not static-denied?)
@@ -521,6 +525,7 @@
                                             :field-def field-def
                                             :parent-type-def parent-type-def
                                             :target-type-def target-type-def
+                                            :all-types all-types
                                             :selection sub-shape-fields
                                             :ctx ctx
                                             :policies (:policies schema)

@@ -3,7 +3,13 @@
    and typed JDBC row decoding.
 
    All SQL identifiers are strictly validated against ^[a-zA-Z_][a-zA-Z0-9_]*$
-   and double-quoted. Unknown PostgreSQL types are rejected at compile time."
+   and double-quoted. Unknown PostgreSQL types are rejected at compile time.
+
+   Custom PostgreSQL types (or overrides of built-in encoders and decoders)
+   are registered through *type-mappers*, a map bound by grafir.pg.adapter from
+   the adapter's :type-mappers option:
+
+   {:money {:sql \"money\" :encode f :decode f :to-string f :graphql :String}}"
   (:require
     [clojure.data.json :as json])
   (:import
@@ -13,6 +19,7 @@
       Timestamp)
     (java.time
       Instant
+      LocalDate
       OffsetDateTime
       ZoneOffset)
     (java.util
@@ -50,13 +57,45 @@
           :graphql :Int}
    :int8 {:sql "int8"
           :array-elem "int8"
+          :graphql :String}
+   :int2 {:sql "int2"
+          :array-elem "int2"
           :graphql :Int}
+   :float4 {:sql "float4"
+            :array-elem "float4"
+            :graphql :Float}
+   :date {:sql "date"
+          :array-elem "date"
+          :graphql :String}
+   :citext {:sql "citext"
+            :array-elem "citext"
+            :graphql :String}
+   :inet {:sql "inet"
+          :array-elem "inet"
+          :graphql :String}
    :float8 {:sql "float8"
             :array-elem "float8"
             :graphql :Float}
    :bool {:sql "bool"
           :array-elem "bool"
           :graphql :Boolean}})
+
+
+(def ^:dynamic *type-mappers*
+  "Custom PostgreSQL type mappers ({type-kw {:sql ... :encode ... :decode ...}})
+   active for the current adapter call. Bound by grafir.pg.adapter."
+  nil)
+
+
+(defn- type-mapper
+  [pg-type]
+  (when (keyword? pg-type)
+    (get *type-mappers* pg-type)))
+
+
+(defn- scalar-entry
+  [pg-type]
+  (merge (get scalar-pg-types pg-type) (type-mapper pg-type)))
 
 
 (defn valid-ident?
@@ -118,7 +157,8 @@
   [pg-type]
   (cond
     (keyword? pg-type)
-    (if (contains? scalar-pg-types pg-type)
+    (if (or (contains? scalar-pg-types pg-type)
+            (some? (type-mapper pg-type)))
       pg-type
       (throw (ex-info (str "Unsupported PostgreSQL type: " (pr-str pg-type))
                       {:grafir/error :unknown-pg-type
@@ -161,7 +201,7 @@
   (validate-pg-type! pg-type)
   (cond
     (keyword? pg-type)
-    (get-in scalar-pg-types [pg-type :sql])
+    (:sql (scalar-entry pg-type))
 
     (= :array (first pg-type))
     (str (pg-type-sql (second pg-type)) "[]")
@@ -176,7 +216,8 @@
   (validate-pg-type! elem-type)
   (cond
     (keyword? elem-type)
-    (get-in scalar-pg-types [elem-type :array-elem])
+    (let [entry (scalar-entry elem-type)]
+      (or (:array-elem entry) (:sql entry)))
 
     (= :pg-enum (first elem-type))
     (validate-ident! (second elem-type))
@@ -193,7 +234,7 @@
   (validate-pg-type! pg-type)
   (cond
     (keyword? pg-type)
-    (get-in scalar-pg-types [pg-type :graphql])
+    (or (:graphql (scalar-entry pg-type)) :String)
 
     (= :array (first pg-type))
     [:list (pg-type->graphql-type (second pg-type))]
@@ -300,6 +341,120 @@
       (.setValue s))))
 
 
+(defn- ->local-date
+  [v]
+  (cond
+    (instance? LocalDate v) v
+    (instance? java.sql.Date v) (.toLocalDate ^java.sql.Date v)
+    (instance? OffsetDateTime v) (.toLocalDate ^OffsetDateTime v)
+    (string? v) (try
+                  (LocalDate/parse ^String v)
+                  (catch Exception e
+                    (throw (ex-info (str "Invalid date value: " (pr-str v))
+                                    {:grafir/error :invalid-pg-value
+                                     :pg-type :date
+                                     :value v}
+                                    e))))
+    :else (throw (ex-info (str "Expected LocalDate or ISO-8601 date string, got: " (pr-str v))
+                          {:grafir/error :invalid-pg-value
+                           :pg-type :date
+                           :value v}))))
+
+
+(defn- ->pg-object
+  "Wraps a string value in a PGobject of the given PostgreSQL type so the
+   server compares it with that type's operators (for example case-insensitive
+   citext equality) instead of varchar."
+  [^String type-name v]
+  (if (instance? PGobject v)
+    v
+    (doto (PGobject.)
+      (.setType type-name)
+      (.setValue (str v)))))
+
+
+(defn- pg-object-value
+  [v]
+  (if (instance? PGobject v)
+    (.getValue ^PGobject v)
+    (str v)))
+
+
+(defn- ->integral
+  [pg-type v]
+  (cond
+    (integer? v) (long v)
+    (string? v) (try
+                  (Long/parseLong ^String v)
+                  (catch NumberFormatException e
+                    (throw (ex-info (str "Invalid integer value: " (pr-str v))
+                                    {:grafir/error :invalid-pg-value
+                                     :pg-type pg-type
+                                     :value v}
+                                    e))))
+    :else (throw (ex-info (str "Expected integer value, got: " (pr-str v))
+                          {:grafir/error :invalid-pg-value
+                           :pg-type pg-type
+                           :value v}))))
+
+
+(defn- ->decimal
+  [v]
+  (try
+    (bigdec v)
+    (catch Exception e
+      (throw (ex-info (str "Invalid numeric value: " (pr-str v))
+                      {:grafir/error :invalid-pg-value
+                       :pg-type :numeric
+                       :value v}
+                      e)))))
+
+
+(defn- ->double
+  [pg-type v]
+  (cond
+    (number? v) (double v)
+    (string? v) (try
+                  (Double/parseDouble ^String v)
+                  (catch NumberFormatException e
+                    (throw (ex-info (str "Invalid float value: " (pr-str v))
+                                    {:grafir/error :invalid-pg-value
+                                     :pg-type pg-type
+                                     :value v}
+                                    e))))
+    :else (throw (ex-info (str "Expected number, got: " (pr-str v))
+                          {:grafir/error :invalid-pg-value
+                           :pg-type pg-type
+                           :value v}))))
+
+
+(defn- encode-scalar
+  [pg-type value]
+  (if-let [enc (:encode (type-mapper pg-type))]
+    (enc value)
+    (case pg-type
+      :uuid (->uuid value)
+      :timestamptz (->offset-date-time value)
+      :numeric (->decimal value)
+      :jsonb (->pg-jsonb value)
+      (:text :varchar) (str value)
+      :citext (->pg-object "citext" value)
+      :inet (->pg-object "inet" value)
+      :date (->local-date value)
+      :int2 (short (->integral :int2 value))
+      :int4 (int (->integral :int4 value))
+      :int8 (->integral :int8 value)
+      :float4 (float (->double :float4 value))
+      :float8 (->double :float8 value)
+      :bool (if (boolean? value)
+              value
+              (throw (ex-info (str "Expected boolean value, got: " (pr-str value))
+                              {:grafir/error :invalid-pg-value
+                               :pg-type :bool
+                               :value value})))
+      value)))
+
+
 (defn encode-param
   "Encodes a Clojure value for PostgreSQL JDBC binding according to pg-type.
    When conn (java.sql.Connection) is provided, [:array elem-type] values are
@@ -313,16 +468,7 @@
      nil
      (cond
        (keyword? pg-type)
-       (case pg-type
-         :uuid (->uuid value)
-         :timestamptz (->offset-date-time value)
-         :numeric (bigdec value)
-         :jsonb (->pg-jsonb value)
-         (:text :varchar) (str value)
-         :int4 (int value)
-         :int8 (long value)
-         :float8 (double value)
-         :bool (boolean value))
+       (encode-scalar pg-type value)
 
        (= :pg-enum (first pg-type))
        (->pg-enum (second pg-type) value)
@@ -337,7 +483,10 @@
                                               (nil? e) nil
                                               (= :pg-enum (when (vector? elem-type) (first elem-type)))
                                               (if (keyword? e) (name e) (str e))
-                                              :else (encode-param conn elem-type e)))
+                                              :else (let [v (encode-param conn elem-type e)]
+                                                      (if (instance? PGobject v)
+                                                        (.getValue ^PGobject v)
+                                                        v))))
                                           elems))]
              (.createArrayOf conn (pg-array-element-type-name elem-type) encoded))
            (pg-array elem-type elems)))))))
@@ -352,6 +501,32 @@
     param))
 
 
+(defn- decode-scalar
+  [pg-type value]
+  (if-let [dec (:decode (type-mapper pg-type))]
+    (dec value)
+    (case pg-type
+      :uuid (->uuid value)
+      :timestamptz (->instant value)
+      :numeric (if (instance? BigDecimal value) value (->decimal value))
+      :jsonb (let [raw (cond
+                         (instance? PGobject value) (.getValue ^PGobject value)
+                         (string? value) value
+                         :else nil)]
+               (if (some? raw)
+                 (json/read-str raw :key-fn keyword)
+                 value))
+      (:text :varchar) (str value)
+      (:citext :inet) (pg-object-value value)
+      :date (->local-date value)
+      (:int2 :int4 :int8) (->integral pg-type value)
+      (:float4 :float8) (->double pg-type value)
+      :bool (boolean value)
+      (if (instance? PGobject value)
+        (.getValue ^PGobject value)
+        value))))
+
+
 (defn decode-value
   "Decodes a single JDBC column value into a typed Clojure value according to pg-type.
    Never passes through raw JSON strings or PGobject instances."
@@ -361,21 +536,7 @@
     nil
     (cond
       (keyword? pg-type)
-      (case pg-type
-        :uuid (->uuid value)
-        :timestamptz (->instant value)
-        :numeric (if (instance? BigDecimal value) value (bigdec value))
-        :jsonb (let [raw (cond
-                           (instance? PGobject value) (.getValue ^PGobject value)
-                           (string? value) value
-                           :else nil)]
-                 (if (some? raw)
-                   (json/read-str raw :key-fn keyword)
-                   value))
-        (:text :varchar) (str value)
-        (:int4 :int8) (long value)
-        :float8 (double value)
-        :bool (boolean value))
+      (decode-scalar pg-type value)
 
       (= :pg-enum (first pg-type))
       (let [s (cond
@@ -388,8 +549,8 @@
       (= :array (first pg-type))
       (let [elem-type (second pg-type)
             raw-elems (cond
-                        (instance? Array value) (seq (.getArray ^Array value))
-                        (.isArray (class value)) (seq value)
+                        (instance? Array value) (seq (object-array (.getArray ^Array value)))
+                        (.isArray (.getClass ^Object value)) (seq (object-array value))
                         (sequential? value) value
                         :else (throw (ex-info (str "Expected SQL Array or sequential value, got: " (pr-str value))
                                               {:grafir/error :invalid-pg-value
@@ -398,15 +559,101 @@
         (mapv #(decode-value elem-type %) raw-elems)))))
 
 
+(defn raw-db-value?
+  "Returns true if v is a raw JDBC driver value (PGobject, java.sql.Array,
+   java.sql.Timestamp, or java.sql.Date) that still needs decoding."
+  [v]
+  (or (instance? PGobject v)
+      (instance? Array v)
+      (instance? Timestamp v)
+      (instance? java.sql.Date v)))
+
+
+(defn- string-output
+  [pg-type v]
+  (let [to-string (:to-string (type-mapper pg-type))]
+    (cond
+      (string? v) v
+      (some? to-string) (to-string v)
+      (= :jsonb pg-type) (json/write-str v)
+      (instance? BigDecimal v) (.toPlainString ^BigDecimal v)
+      (keyword? v) (name v)
+      :else (str v))))
+
+
+(defn adapt-output
+  "Adapts a decoded value for the GraphQL named type it is bound to. Values
+   bound to the built-in :String or :ID scalars are rendered as strings
+   (ISO-8601 for timestamptz and date, JSON text for jsonb, decimal text for
+   int8 and numeric), so they never fail built-in scalar serialization.
+   Values bound to any other scalar (for example :DateTime or :JSON custom
+   scalars) keep their typed representation."
+  [pg-type gql-named-type v]
+  (cond
+    (nil? v) nil
+    (not (contains? #{:String :ID} gql-named-type)) v
+
+    (and (vector? pg-type) (= :array (first pg-type)) (sequential? v))
+    (mapv #(adapt-output (second pg-type) gql-named-type %) v)
+
+    :else (string-output pg-type v)))
+
+
+(defn decoded-row?
+  "Returns true if row was produced by decode-row."
+  [row]
+  (true? (::decoded (meta row))))
+
+
+(defn validate-type-mappers!
+  "Validates custom :type-mappers ({type-kw {:sql ... :encode ... :decode ...}})
+   at adapter creation time. SQL type names must be safe identifiers because
+   they are interpolated into casts."
+  [mappers]
+  (when (some? mappers)
+    (when-not (map? mappers)
+      (throw (ex-info ":type-mappers must be a map"
+                      {:grafir/error :invalid-type-mapper})))
+    (doseq [[k m] mappers]
+      (when-not (and (keyword? k) (nil? (namespace k)))
+        (throw (ex-info (str "Invalid :type-mappers key: " (pr-str k))
+                        {:grafir/error :invalid-type-mapper
+                         :pg-type k})))
+      (when-not (map? m)
+        (throw (ex-info (str "Invalid type mapper for " k)
+                        {:grafir/error :invalid-type-mapper
+                         :pg-type k})))
+      (when-not (or (contains? scalar-pg-types k) (some? (:sql m)))
+        (throw (ex-info (str "Custom type mapper " k " requires :sql")
+                        {:grafir/error :invalid-type-mapper
+                         :pg-type k})))
+      (doseq [ik [:sql :array-elem]]
+        (when (some? (get m ik))
+          (validate-ident! (get m ik))))
+      (doseq [fk [:encode :decode :to-string]]
+        (when (and (some? (get m fk)) (not (fn? (get m fk))))
+          (throw (ex-info (str "Type mapper " k " option " fk " must be a function")
+                          {:grafir/error :invalid-type-mapper
+                           :pg-type k}))))
+      (when (and (some? (:graphql m)) (not (keyword? (:graphql m))))
+        (throw (ex-info (str "Type mapper " k " option :graphql must be a keyword")
+                        {:grafir/error :invalid-type-mapper
+                         :pg-type k})))))
+  mappers)
+
+
 (defn decode-row
   "Decodes a JDBC result row map into a plain Clojure map with typed values
-   according to field-type-map ({field-kw pg-type})."
+   according to field-type-map ({field-kw pg-type}). The result carries
+   metadata marking it as decoded (see decoded-row?)."
   [row field-type-map]
   (when (some? row)
-    (reduce-kv
-      (fn [acc k v]
-        (if-let [pg-type (get field-type-map k)]
-          (assoc acc k (decode-value pg-type v))
-          (assoc acc k v)))
-      {}
-      row)))
+    (with-meta
+      (reduce-kv
+        (fn [acc k v]
+          (if-let [pg-type (get field-type-map k)]
+            (assoc acc k (decode-value pg-type v))
+            (assoc acc k v)))
+        {}
+        row)
+      {::decoded true})))

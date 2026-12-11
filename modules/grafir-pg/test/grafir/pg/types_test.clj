@@ -50,7 +50,7 @@
              [:text "text" :String]
              [:varchar "varchar" :String]
              [:int4 "int4" :Int]
-             [:int8 "int8" :Int]
+             [:int8 "int8" :String]
              [:float8 "float8" :Float]
              [:bool "bool" :Boolean]
              [[:array :text] "text[]" [:list :String]]

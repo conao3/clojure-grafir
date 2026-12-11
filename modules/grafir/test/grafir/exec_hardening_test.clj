@@ -1,5 +1,6 @@
 (ns grafir.exec-hardening-test
   (:require
+    [clojure.string :as str]
     [clojure.test :refer [deftest is testing]]
     [grafir.adapter :as adapter]
     [grafir.exec :as exec]
@@ -412,3 +413,104 @@
                (mapv #(dissoc % :timeout-ms) @calls)))
         (testing "adapters receive the remaining request budget"
           (is (every? #(<= 0 (:timeout-ms %) 60000) @calls)))))))
+
+
+(defrecord HookedAdapter
+  [calls wraps call-thunk?]
+
+  adapter/DataSourceAdapter
+
+  (compile-type [_ _ _ _] nil)
+
+
+  (compile-field
+    [_ _ _ field-def _]
+    (select-keys field-def [:mem/collection :mem/key]))
+
+
+  (validate-plan-field [_ _ _ _] :ok)
+
+
+  (plan-step
+    [_ step-ctx]
+    {:step/id (:step/id step-ctx)
+     :step/level (:step/level step-ctx)
+     :step/depends-on (:step/depends-on step-ctx)
+     :step/kind (if (= :child (:kind step-ctx)) :mem/batch-get :mem/scan)
+     :mem/collection (get-in step-ctx [:field-def :adapter-meta :mem/collection])})
+
+
+  (execute-step
+    [_ exec-ctx step parent-rows]
+    (swap! calls conj (:mem/snapshot exec-ctx))
+    (let [coll (get store (:mem/collection step))]
+      (if (:step/batch? step)
+        (into {} (map (fn [p] [(:id p) (get coll (:id p) [])])) parent-rows)
+        coll)))
+
+
+  adapter/FieldValueAdapter
+
+  (read-field-value
+    [_ {:keys [field-name field-def]} parent-val]
+    (if-let [k (get-in field-def [:adapter-meta :mem/key])]
+      (some-> (get parent-val k) str/upper-case)
+      (get parent-val field-name)))
+
+
+  adapter/OperationAdapter
+
+  (wrap-operation
+    [_ _ op-info thunk]
+    (swap! wraps conj op-info)
+    (when call-thunk?
+      (thunk {:mem/snapshot 42}))))
+
+
+(defn- hooked-schema
+  [a]
+  (schema/compile-schema
+    {:auth-mode :permissive
+     :adapters {:mem a}
+     :types {:Team {:kind :object
+                    :adapter :mem
+                    :fields {:id {:type [:non-null :ID]}
+                             :label {:type :String :mem/key :name}}}
+             :Org {:kind :object
+                   :adapter :mem
+                   :fields {:id {:type [:non-null :ID]}
+                            :name {:type :String}
+                            :teams {:type [:list :Team]
+                                    :mem/collection :teams}}}
+             :Query {:fields {:orgs {:type [:list :Org]
+                                     :adapter :mem
+                                     :mem/collection :orgs}}}
+             :Mutation {:fields {:touch {:type :String
+                                         :resolve (fn [_ _ _] "ok")}}}}}))
+
+
+(deftest optional-execution-adapter-hooks-test
+  (testing "FieldValueAdapter reads plain fields and OperationAdapter overrides reach every step"
+    (let [calls (atom [])
+          wraps (atom [])
+          s (hooked-schema (->HookedAdapter calls wraps true))
+          res (exec/execute s "{ orgs { name teams { label } } }")]
+      (is (= {:data {:orgs [{:name "Acme" :teams [{:label "CORE"} {:label "OPS"}]}
+                            {:name "Globex" :teams [{:label "R&D"}]}]}}
+             res))
+      (is (= [{:operation :query :step-count 2}] @wraps))
+      (is (= [42 42] @calls))))
+
+  (testing "mutations are never wrapped as read operations"
+    (let [wraps (atom [])
+          s (hooked-schema (->HookedAdapter (atom []) wraps true))]
+      (is (= {:data {:touch "ok"}} (exec/execute s "mutation { touch }")))
+      (is (empty? @wraps))))
+
+  (testing "a wrapper that never calls its thunk fails the operation with a masked error"
+    (let [errors (atom [])
+          s (hooked-schema (->HookedAdapter (atom []) (atom []) false))
+          res (exec/execute s "{ orgs { name } }" {:on-error #(swap! errors conj %)})]
+      (is (nil? (:data res)))
+      (is (= "Internal server error" (get-in res [:errors 0 :message])))
+      (is (= 1 (count @errors))))))

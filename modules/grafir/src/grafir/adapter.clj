@@ -23,7 +23,10 @@
   (validate-plan-field
     [adapter field-ir args auth-meta]
     "Validate a field selection at query plan time (for example, rejecting
-     filter or sort arguments over masked columns). Throws ex-info on failure.")
+     filter or sort arguments over masked columns). Throws ex-info on failure.
+
+     auth-meta carries :masked-fields (the target type's :on-deny :mask
+     fields), :ctx, :policies, and :all-types.")
 
   (plan-step
     [adapter step-ctx]
@@ -133,7 +136,8 @@
     :field-name      field keyword
     :field-def       compiled field definition (with :adapter-meta)
     :parent-type-def compiled parent type definition
-    :target-type-def compiled definition of the field's named type}"
+    :target-type-def compiled definition of the field's named type
+    :all-types       map of every compiled type keyword to its definition}"
 
   (plan-field-kind
     [adapter field-info]
@@ -181,3 +185,46 @@
   (if (planning-adapter? adapter)
     (plan-parent-key adapter field-info)
     (or (get-in field-info [:field-def :adapter-meta :parent-key]) :id)))
+
+
+;; ---------------------------------------------------------------------------
+;; Optional execution extensions (field reads and operation scopes)
+;; ---------------------------------------------------------------------------
+
+(defprotocol FieldValueAdapter
+  "Optional extension contract that lets an adapter read a plain field value
+   from a parent record, for example to resolve a column alias or decode a
+   driver value in a record returned by a Clojure resolver. grafir calls it in
+   place of its default map lookup for fields bound to the adapter that have
+   no resolver."
+
+  (read-field-value
+    [adapter field-info parent-val]
+    "Returns the value of a field read from parent-val. field-info is
+     {:field-name kw :field-def compiled-field-def :parent-type kw}."))
+
+
+(defn field-value-adapter?
+  "Returns true if x implements the optional FieldValueAdapter protocol."
+  [x]
+  (satisfies? FieldValueAdapter x))
+
+
+(defprotocol OperationAdapter
+  "Optional extension contract that lets an adapter wrap the execution of a
+   whole read (query) operation, for example to run every level inside one
+   consistent snapshot."
+
+  (wrap-operation
+    [adapter exec-ctx op-info thunk]
+    "Must call (thunk overrides) exactly once and return its result.
+     overrides (a map or nil) is merged into the adapter context of every
+     step. op-info is {:operation :query :step-count n}, where n counts the
+     plan steps bound to this adapter. exec-ctx is the request ctx merged with
+     the adapter context and the remaining budget as :timeout-ms."))
+
+
+(defn operation-adapter?
+  "Returns true if x implements the optional OperationAdapter protocol."
+  [x]
+  (satisfies? OperationAdapter x))
