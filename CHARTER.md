@@ -21,7 +21,7 @@ Regardless of how the implementation evolves, preserve these four invariants.
 
 ### Fail-Closed Authorization and Non-Interference
 
-- Unexposed domain fields, protected fields or mutations without explicit authorization rules, silent masks on Non-Null fields, and filter or sort arguments over masked fields are rejected before data fetches run.
+- Unexposed domain fields, protected fields or mutations without explicit authorization rules, silent masks on Non-Null fields, and filter or sort arguments over fields that may be masked for the caller are rejected before data fetches run.
 - Denied or masked field values never affect the shaped GraphQL response, internally fetched helper fields never appear in response data, and Non-Null bubbling records exact GraphQL error paths.
 
 ### Predictable Batching and Shaper Integrity
