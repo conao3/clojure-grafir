@@ -161,6 +161,17 @@
           (recur (rest rows) (conj seen k) (conj acc k)))))))
 
 
+(defn- canonical-parent-key
+  "Returns the typed representation of parent key k for key-type (for example
+   a java.util.UUID for a UUID string returned by a Clojure resolver), or
+   ::invalid when k cannot be a value of key-type and so matches no row."
+  [key-type k]
+  (try
+    (types/decode-value key-type k)
+    (catch Exception _
+      ::invalid)))
+
+
 (defn- bind-parent-keys
   [sql-vec parent-key-type parent-keys]
   (let [arr-param (types/pg-array parent-key-type parent-keys)]
@@ -229,30 +240,39 @@
           :else decoded))
 
       :pg/batch-select
+      ;; Parent keys may come from Clojure resolvers in a different
+      ;; representation than the decoded key column (a UUID string versus a
+      ;; java.util.UUID): keys bind and group by their canonical typed value,
+      ;; and the result map is keyed by each exact parent key value.
       (let [key-field (or (:pg/parent-key-field step) :id)
             key-type (:pg/parent-key-type step)
-            parent-keys (dedupe-parent-keys parent-rows key-field)]
-        (if (empty? parent-keys)
-          {}
-          (let [sql-vec (bind-parent-keys (:pg/sql step) key-type parent-keys)
-                raw-rows (execute-sql connectable sql-vec sql-opts)
-                decode-map (assoc field-types :_grafir_parent_key key-type)
-                decoded-rows (mapv #(types/decode-row % decode-map) raw-rows)
-                grouped (reduce (fn [acc row]
+            parent-keys (dedupe-parent-keys parent-rows key-field)
+            canonical (into {} (map (fn [pk] [pk (canonical-parent-key key-type pk)])) parent-keys)
+            sql-keys (into [] (comp (map canonical) (remove #(= ::invalid %)) (distinct)) parent-keys)
+            grouped (if (empty? sql-keys)
+                      {}
+                      (let [sql-vec (bind-parent-keys (:pg/sql step) key-type sql-keys)
+                            raw-rows (execute-sql connectable sql-vec sql-opts)
+                            decode-map (assoc field-types :_grafir_parent_key key-type)
+                            decoded-rows (mapv #(types/decode-row % decode-map) raw-rows)]
+                        (reduce (fn [acc row]
                                   (let [pk (:_grafir_parent_key row)
                                         clean-row (dissoc row :_grafir_parent_key)]
                                     (update acc pk (fnil conj []) clean-row)))
                                 {}
-                                decoded-rows)]
-            (cond
-              (some? connection)
-              (into {} (map (fn [pk] [pk (build-connection (get grouped pk []) connection)])) parent-keys)
+                                decoded-rows)))
+            rows-for (fn [pk] (get grouped (get canonical pk) []))]
+        (if (empty? parent-keys)
+          {}
+          (cond
+            (some? connection)
+            (into {} (map (fn [pk] [pk (build-connection (rows-for pk) connection)])) parent-keys)
 
-              (= :one cardinality)
-              (into {} (map (fn [pk] [pk (first (get grouped pk))])) parent-keys)
+            (= :one cardinality)
+            (into {} (map (fn [pk] [pk (first (rows-for pk))])) parent-keys)
 
-              :else
-              (into {} (map (fn [pk] [pk (get grouped pk [])])) parent-keys)))))
+            :else
+            (into {} (map (fn [pk] [pk (rows-for pk)])) parent-keys))))
 
       (throw (ex-info (str "Unsupported grafir-pg step kind: " (pr-str (:step/kind step)))
                       {:grafir/error :unsupported-step-kind

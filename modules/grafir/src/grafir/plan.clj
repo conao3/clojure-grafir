@@ -36,9 +36,23 @@
     (.toString sb)))
 
 
+(defn- document-operations
+  [doc]
+  (filterv #(= :operation-definition (:kind %)) (:definitions doc)))
+
+
+(defn- document-fragments
+  [doc]
+  (into {}
+        (keep (fn [d]
+                (when (= :fragment-definition (:kind d))
+                  [(:name d) d])))
+        (:definitions doc)))
+
+
 (defn- select-operation
   [doc operation-name]
-  (let [ops (filterv #(= :operation-definition (:kind %)) (:definitions doc))]
+  (let [ops (or (:trusted/operations doc) (document-operations doc))]
     (cond
       (empty? ops)
       (throw (ex-info "Document contains no executable operations"
@@ -105,9 +119,14 @@
 
 
 (defn- coerce-field-args
+  "Coerces a field's AST arguments, applying declared defaults (normalized to
+   the coerced representation) and running each argument's compiled
+   :malli/explain domain validator on provided values."
   [coerce-schema field-def ast-args coerced-vars]
   (let [arg-defs (:args field-def)
-        ast-by-name (into {} (map (juxt :name :value)) ast-args)]
+        ast-by-name (into {} (map (juxt :name :value)) ast-args)
+        default-of (fn [arg-def]
+                     (coerce/normalize-default coerce-schema (:type arg-def) (:default arg-def)))]
     (reduce-kv
       (fn [acc arg-kw arg-def]
         (let [aname (name arg-kw)]
@@ -115,12 +134,16 @@
             (if (and (= :variable (:kind val-node))
                      (not (contains? coerced-vars (:name val-node))))
               (if (:has-default? arg-def)
-                (assoc acc arg-kw (:default arg-def))
+                (assoc acc arg-kw (default-of arg-def))
                 acc)
               (assoc acc arg-kw
-                     (coerce/coerce-literal coerce-schema (:type arg-def) val-node coerced-vars)))
+                     (coerce/check-domain!
+                       (:malli/explain arg-def)
+                       (coerce/coerce-literal coerce-schema (:type arg-def) val-node coerced-vars [aname])
+                       (str "argument " aname)
+                       [aname])))
             (if (:has-default? arg-def)
-              (assoc acc arg-kw (:default arg-def))
+              (assoc acc arg-kw (default-of arg-def))
               acc))))
       {}
       arg-defs)))
@@ -669,7 +692,12 @@
                             (+ (System/nanoTime) (* (long timeout-ms) 1000000))))
          _ (check-deadline! eff-deadline)
          trusted? (and (map? query-or-ast) (contains? query-or-ast :trusted/id))
+         ;; A trusted-store entry carries its pre-parsed AST plus the operation
+         ;; list and fragment index computed once at registration.
          doc (cond
+               (and trusted? (contains? query-or-ast :trusted/operations))
+               (assoc (:ast query-or-ast) :trusted/operations (:trusted/operations query-or-ast))
+
                trusted? (:ast query-or-ast)
                (string? query-or-ast) (parser/parse-document query-or-ast limits)
                (map? query-or-ast) query-or-ast
@@ -696,11 +724,9 @@
                                          :grafir/public? true})))
          coerced-vars (coerce/coerce-variable-values compiled-schema (:variable-definitions op) variables)
          all-types (introspection/all-types compiled-schema)
-         fragments (into {}
-                         (keep (fn [d]
-                                 (when (= :fragment-definition (:kind d))
-                                   [(:name d) d])))
-                         (:definitions doc))
+         fragments (if (and trusted? (contains? query-or-ast :trusted/fragments))
+                     (:trusted/fragments query-or-ast)
+                     (document-fragments doc))
          root-sels (collect-selections compiled-schema all-types fragments root-type-kw (:selection-set op) coerced-vars eff-deadline)
          pstate {:schema compiled-schema
                  :all-types all-types
@@ -766,6 +792,11 @@
    of {doc-id query-string}. Pre-parses, validates, and indexes every document
    by both its registered doc-id and its SHA-256 hex digest.
 
+   Each entry caches only request-independent structure: the parsed AST, its
+   operation list, and its fragment index. explain and execute reuse them
+   without parsing or validating again, and bind ctx and variables per
+   request, so no principal-specific decision or value is cached.
+
    Throws ex-info if any registered document has syntax or validation errors."
   [compiled-schema docs-map]
   (let [entries (reduce-kv
@@ -779,17 +810,12 @@
                                          :errors errs})))
                       (let [digest (sha256-hex query-str)
                             id-str (if (keyword? doc-id) (name doc-id) (str doc-id))
-                            ops (filterv #(= :operation-definition (:kind %)) (:definitions ast))
-                            single-static-plan (when (and (= 1 (count ops))
-                                                          (empty? (:variable-definitions (first ops))))
-                                                 (try
-                                                   (explain compiled-schema {:trusted/id id-str :ast ast} {})
-                                                   (catch Exception _ nil)))
                             entry {:trusted/id id-str
                                    :trusted/hash digest
                                    :source query-str
                                    :ast ast
-                                   :static-plan single-static-plan}]
+                                   :trusted/operations (document-operations ast)
+                                   :trusted/fragments (document-fragments ast)}]
                         (cond-> (assoc acc
                                        doc-id entry
                                        id-str entry
@@ -800,6 +826,12 @@
     {:trusted/store? true
      :schema compiled-schema
      :entries entries}))
+
+
+(defn find-trusted
+  "Returns the registered document for an ID or SHA-256 hex hash, or nil."
+  [store id-or-hash]
+  (get-in store [:entries id-or-hash]))
 
 
 (defn resolve-trusted

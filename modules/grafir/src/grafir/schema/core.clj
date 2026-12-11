@@ -277,7 +277,7 @@
 
 
 (defn- normalize-arg
-  [arg-kw arg-def context]
+  [arg-kw arg-def context malli-opts]
   (assert-user-name! arg-kw context)
   (let [t (validate-type-expr! (:type arg-def) context)
         has-default? (contains? arg-def :default)
@@ -297,7 +297,16 @@
              :deprecated? deprecated?
              :deprecation-reason (or dep-reason (when deprecated? "No longer supported"))}
       has-default? (assoc :default (:default arg-def))
-      (contains? arg-def :max) (assoc :max (:max arg-def)))))
+      (contains? arg-def :max) (assoc :max (:max arg-def))
+      (contains? arg-def :malli/schema)
+      (assoc :malli/schema (:malli/schema arg-def)
+             :malli/explain (try
+                              (schema-malli/explainer (:malli/schema arg-def) malli-opts)
+                              (catch Exception e
+                                (throw (ex-info (str "Invalid :malli/schema on argument " context)
+                                                {:grafir/error :invalid-malli-schema
+                                                 :context context}
+                                                e))))))))
 
 
 (defn- normalize-enum-values
@@ -371,13 +380,13 @@
 
 (defn- normalize-field
   [type-name type-def field-kw field-def {:keys [policies auth-mode default-list-max adapters schema-opts
-                                                 query-type mutation-type]}]
+                                                 query-type mutation-type malli-opts]}]
   (let [ctx-str (str (name type-name) "." (name field-kw))]
     (assert-user-name! field-kw ctx-str)
     (let [t (validate-type-expr! (:type field-def) ctx-str)
           args (into {}
                      (map (fn [[ak av]]
-                            [ak (normalize-arg ak av (str ctx-str "(" (name ak) ")"))]))
+                            [ak (normalize-arg ak av (str ctx-str "(" (name ak) ")") malli-opts)]))
                      (:args field-def))
           auth-rule (if (contains? field-def :auth)
                       (:auth field-def)
@@ -515,7 +524,7 @@
      :repeatable? (boolean (:repeatable? dir-def))
      :args (into {}
                  (map (fn [[ak av]]
-                        [ak (normalize-arg ak av (str "@" (name dir-kw) "(" (name ak) ")"))]))
+                        [ak (normalize-arg ak av (str "@" (name dir-kw) "(" (name ak) ")") nil)]))
                  (:args dir-def))}))
 
 
@@ -664,6 +673,7 @@
                          (boolean (:introspection? schema-def))
                          true)
         introspection-auth (:introspection-auth schema-def)
+        enum-values (or (:enum-values schema-def) :string)
         policies (or (:policies schema-def) {})
         adapters (or (:adapters schema-def) {})
         malli-registry (:malli/registry schema-def)
@@ -675,6 +685,10 @@
       (throw (ex-info (str "Invalid :auth-mode: " (pr-str auth-mode))
                       {:grafir/error :invalid-auth-mode
                        :auth-mode auth-mode})))
+    (when-not (contains? #{:string :keyword} enum-values)
+      (throw (ex-info (str "Invalid :enum-values: expected :string or :keyword, got " (pr-str enum-values))
+                      {:grafir/error :invalid-enum-values
+                       :enum-values enum-values})))
     (when-not (and (int? default-list-max) (pos? default-list-max))
       (throw (ex-info (str "Invalid :default-list-max: must be a positive integer, got " (pr-str default-list-max))
                       {:grafir/error :invalid-list-max
@@ -697,20 +711,31 @@
 
     ;; Step 1: Expand Malli objects and collect generated enum types
     (let [raw-types (or (:types schema-def) {})
+          input-malli-type? (fn [tdef] (= :input-object (infer-type-kind tdef)))
           ref->gql-type (into {}
                               (keep (fn [[tk tdef]]
                                       (when-let [r (:malli/ref tdef)]
-                                        [r tk])))
+                                        (when-not (input-malli-type? tdef)
+                                          [r tk]))))
                               raw-types)
+          input-ref->gql-type (into {}
+                                    (keep (fn [[tk tdef]]
+                                            (when-let [r (:malli/ref tdef)]
+                                              (when (input-malli-type? tdef)
+                                                [r tk]))))
+                                    raw-types)
           {:keys [expanded-types generated-types]}
           (reduce-kv
             (fn [acc tk tdef]
               (if (contains? tdef :malli/ref)
-                (let [{:keys [type-def generated-types]}
-                      (schema-malli/expand-object
-                        tk tdef {:malli-registry malli-registry
-                                 :type-mappers type-mappers
-                                 :ref->gql-type ref->gql-type})]
+                (let [malli-opts {:malli-registry malli-registry
+                                  :type-mappers type-mappers
+                                  :ref->gql-type ref->gql-type
+                                  :input-ref->gql-type input-ref->gql-type}
+                      {:keys [type-def generated-types]}
+                      (if (input-malli-type? tdef)
+                        (schema-malli/expand-input-object tk tdef malli-opts)
+                        (schema-malli/expand-object tk tdef malli-opts))]
                   (-> acc
                       (assoc-in [:expanded-types tk] type-def)
                       (update :generated-types merge generated-types)))
@@ -729,7 +754,9 @@
                      :auth-mode auth-mode
                      :default-list-max default-list-max
                      :adapters adapters
-                     :schema-opts schema-opts}
+                     :schema-opts schema-opts
+                     :malli-opts {:malli-registry malli-registry
+                                  :type-mappers type-mappers}}
           ;; Step 2: Compile custom scalars
           custom-scalars (into {}
                                (map (fn [[sk sdef]]
@@ -818,7 +845,9 @@
                                       :description (:description tdef)
                                       :one-of? one-of?
                                       :fields fields}
-                               (:directives tdef) (assoc :directives (:directives tdef))))
+                               (:directives tdef) (assoc :directives (:directives tdef))
+                               (:malli/ref tdef) (assoc :malli/ref (:malli/ref tdef))
+                               (:malli/explain tdef) (assoc :malli/explain (:malli/explain tdef))))
 
                            (throw (ex-info (str "Unknown type kind " (pr-str kind) " for " tk)
                                            {:grafir/error :invalid-type-kind
@@ -858,7 +887,8 @@
          :auth-mode auth-mode
          :default-list-max default-list-max
          :introspection? introspection?
-         :introspection-auth introspection-auth}))))
+         :introspection-auth introspection-auth
+         :enum-values enum-values}))))
 
 
 (defn get-type

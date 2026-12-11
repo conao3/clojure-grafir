@@ -10,6 +10,7 @@
   (:require
     [clojure.string :as str]
     [malli.core :as m]
+    [malli.error :as me]
     [malli.registry :as mr]))
 
 
@@ -111,6 +112,11 @@
     gql-type))
 
 
+(defn- non-null-type?
+  [gql-type]
+  (and (vector? gql-type) (= :non-null (first gql-type))))
+
+
 (defn- wrap-non-null
   [gql-type]
   (if (and (vector? gql-type) (= :non-null (first gql-type)))
@@ -142,7 +148,7 @@
         (map-malli-schema child (assoc opts :nullable? true)))
 
       ;; 3. Built-in deterministic scalar mappings
-      (= :string t)
+      (or (= :string t) (= :re t))
       {:type (if nullable? :String [:non-null :String])
        :generated-types {}}
 
@@ -301,21 +307,18 @@
         (schema-excluded-by-meta? schema))))
 
 
-(defn expand-object
-  "Expands a GraphQL object type definition carrying :malli/ref.
-   Supports :expose (allowlist; Malli fields present in :fields are exposed
-   without repeating them in :expose), :exclude (denylist), Malli entry or
-   schema property {:grafir/exclude true}, or omitting both :expose and :exclude
-   to expose all non-excluded Malli map keys.
-   Returns {:type-def <expanded-type-def> :generated-types {<enum-kw> <enum-def>}}."
-  [type-name type-def {:keys [malli-registry type-mappers ref->gql-type]}]
+(defn- select-exposed-entries
+  "Validates :expose / :exclude on a Malli-backed type definition and returns
+   {:ref-key :resolved-schema :entries :exposed-keys :explicit-fields}, where
+   exposed-keys is the ordered, deduplicated vector of Malli keys to expose."
+  [type-name type-def {:keys [malli-registry type-mappers]} kind-label]
   (let [ref-key (:malli/ref type-def)
         has-expose? (contains? type-def :expose)
         has-exclude? (contains? type-def :exclude)
         expose (:expose type-def)
         exclude (:exclude type-def)]
     (when (and has-expose? has-exclude?)
-      (throw (ex-info (str "Malli object " type-name
+      (throw (ex-info (str "Malli " kind-label " " type-name
                            " cannot specify both :expose and :exclude")
                       {:grafir/error :conflicting-malli-expose-exclude
                        :type type-name
@@ -323,14 +326,14 @@
                        :exclude exclude})))
     (when (and has-expose?
                (not (and (vector? expose) (seq expose) (every? keyword? expose))))
-      (throw (ex-info (str "Malli object " type-name
+      (throw (ex-info (str "Malli " kind-label " " type-name
                            " :expose must be a non-empty vector of field keywords")
                       {:grafir/error :invalid-malli-expose
                        :type type-name
                        :expose expose})))
     (when (and has-exclude?
                (not (and (vector? exclude) (every? keyword? exclude))))
-      (throw (ex-info (str "Malli object " type-name
+      (throw (ex-info (str "Malli " kind-label " " type-name
                            " :exclude must be a vector of field keywords")
                       {:grafir/error :invalid-malli-exclude
                        :type type-name
@@ -398,49 +401,210 @@
                              :type type-name
                              :field k
                              :ref ref-key}))))
-        ;; Determine ordered deduplicated Malli keys to expose
-        (let [exposed-keys
-              (if has-expose?
-                (let [base-set (set expose)
-                      extra-malli-keys (filterv (fn [k]
-                                                  (and (contains? explicit-fields k)
-                                                       (not (contains? base-set k))))
-                                                entry-order)]
-                  (into (vec (distinct expose)) extra-malli-keys))
-                (filterv #(not (contains? all-excluded-set %)) entry-order))
-              {:keys [mapped-fields generated-types]}
-              (reduce
-                (fn [acc field-kw]
-                  (let [entry (get entries field-kw)
-                        optional? (boolean (:optional (:props entry)))
-                        {:keys [type generated-types]}
-                        (map-malli-schema (:schema entry)
-                                          {:type-mappers type-mappers
-                                           :ref->gql-type ref->gql-type
-                                           :type-name type-name
-                                           :field-name field-kw
-                                           :nullable? optional?})
-                        override (get explicit-fields field-kw)
-                        merged-field (merge {:type type} override)]
-                    (-> acc
-                        (assoc-in [:mapped-fields field-kw] merged-field)
-                        (update :generated-types merge generated-types))))
-                {:mapped-fields {}
-                 :generated-types {}}
-                exposed-keys)
-              ;; Keep explicit GraphQL-only/computed fields that are not in the Malli map
-              extra-fields (into {}
-                                 (remove (fn [[k _]] (contains? entries k)))
-                                 explicit-fields)
-              final-fields (merge mapped-fields extra-fields)]
-          (when (empty? final-fields)
-            (throw (ex-info (str "Malli object " type-name
-                                 " has no exposed fields after applying exclusions")
-                            {:grafir/error :empty-malli-object
-                             :type type-name
-                             :ref ref-key})))
-          {:type-def (-> type-def
-                         (assoc :kind :object
-                                :fields final-fields)
-                         (dissoc :malli/ref :expose :exclude))
-           :generated-types generated-types})))))
+        {:ref-key ref-key
+         :registry registry
+         :resolved-schema resolved-schema
+         :entries entries
+         :explicit-fields explicit-fields
+         :exposed-keys (if has-expose?
+                         (let [base-set (set expose)
+                               extra-malli-keys (filterv (fn [k]
+                                                           (and (contains? explicit-fields k)
+                                                                (not (contains? base-set k))))
+                                                         entry-order)]
+                           (into (vec (distinct expose)) extra-malli-keys))
+                         (filterv #(not (contains? all-excluded-set %)) entry-order))}))))
+
+
+(defn- map-exposed-fields
+  [type-name entries exposed-keys {:keys [type-mappers ref->gql-type]}]
+  (reduce
+    (fn [acc field-kw]
+      (let [entry (get entries field-kw)
+            optional? (boolean (:optional (:props entry)))
+            {:keys [type generated-types]}
+            (map-malli-schema (:schema entry)
+                              {:type-mappers type-mappers
+                               :ref->gql-type ref->gql-type
+                               :type-name type-name
+                               :field-name field-kw
+                               :nullable? optional?})]
+        (-> acc
+            (assoc-in [:mapped-fields field-kw] {:type type})
+            (update :generated-types merge generated-types))))
+    {:mapped-fields {}
+     :generated-types {}}
+    exposed-keys))
+
+
+(defn expand-object
+  "Expands a GraphQL object type definition carrying :malli/ref.
+   Supports :expose (allowlist; Malli fields present in :fields are exposed
+   without repeating them in :expose), :exclude (denylist), Malli entry or
+   schema property {:grafir/exclude true}, or omitting both :expose and :exclude
+   to expose all non-excluded Malli map keys.
+   Returns {:type-def <expanded-type-def> :generated-types {<enum-kw> <enum-def>}}."
+  [type-name type-def opts]
+  (let [{:keys [ref-key entries explicit-fields exposed-keys]}
+        (select-exposed-entries type-name type-def opts "object")
+        {:keys [mapped-fields generated-types]}
+        (map-exposed-fields type-name entries exposed-keys opts)
+        mapped-fields (into {}
+                            (map (fn [[k f]] [k (merge f (get explicit-fields k))]))
+                            mapped-fields)
+        ;; Keep explicit GraphQL-only/computed fields that are not in the Malli map
+        extra-fields (into {}
+                           (remove (fn [[k _]] (contains? entries k)))
+                           explicit-fields)
+        final-fields (merge mapped-fields extra-fields)]
+    (when (empty? final-fields)
+      (throw (ex-info (str "Malli object " type-name
+                           " has no exposed fields after applying exclusions")
+                      {:grafir/error :empty-malli-object
+                       :type type-name
+                       :ref ref-key})))
+    {:type-def (-> type-def
+                   (assoc :kind :object
+                          :fields final-fields)
+                   (dissoc :malli/ref :expose :exclude))
+     :generated-types generated-types}))
+
+
+;; ---------------------------------------------------------------------------
+;; Input Objects and Domain Validation
+;; ---------------------------------------------------------------------------
+
+(def ^:private validatable-leaf-types
+  "Malli leaf schema types whose valid values have the same representation as
+   coerced GraphQL input values, so Malli can validate them after coercion."
+  #{:string :boolean :double :float :int :gql/int32 :gql/id :re
+    'string? 'boolean? 'double? 'int? 'integer? 'pos-int? 'neg-int? 'nat-int?})
+
+
+(defn- validatable-schema?
+  "Returns true when schema (after unwrapping :maybe, :and, :vector,
+   :sequential, and non-input registry references) bottoms out in a leaf type
+   with the coerced GraphQL representation. Enums, nested input objects, and
+   custom-mapped types (such as :uuid or :inst) are validated by GraphQL
+   coercion and their own input type instead."
+  [schema input-refs]
+  (loop [schema schema
+         depth 0]
+    (when (and schema (< depth 32))
+      (let [t (m/type schema)]
+        (case t
+          (:maybe :and :vector :sequential)
+          (recur (first (m/children schema)) (inc depth))
+
+          :ref
+          (let [k (first (m/children schema))]
+            (when-not (contains? input-refs k)
+              (recur (safe-deref schema) (inc depth))))
+
+          :malli.core/schema
+          (let [form (m/form schema)]
+            (if (keyword? form)
+              (cond
+                (contains? input-refs form) false
+                (contains? validatable-leaf-types form) true
+                :else (recur (safe-deref schema) (inc depth)))
+              (recur (safe-deref schema) (inc depth))))
+
+          (contains? validatable-leaf-types t))))))
+
+
+(defn- humanize-problems
+  [explanation]
+  (mapv (fn [err]
+          {:path (mapv (fn [seg] (if (keyword? seg) (name seg) seg)) (:in err))
+           :message (str (:message err))})
+        (:errors (me/with-error-messages explanation))))
+
+
+(defn explainer
+  "Compiles a Malli schema into a function (fn [value]) returning nil when
+   value is valid, or a vector of {:path [...] :message str} problems with
+   humanized messages."
+  ([schema]
+   (let [explain (m/explainer schema)]
+     (fn [value]
+       (when-let [explanation (explain value)]
+         (humanize-problems explanation)))))
+  ([schema-form {:keys [malli-registry type-mappers]}]
+   (explainer (m/schema schema-form {:registry (build-registry malli-registry type-mappers)}))))
+
+
+(defn expand-input-object
+  "Expands a GraphQL input object type definition carrying :malli/ref.
+   Exposure follows the same rules as expand-object (:expose, :exclude,
+   {:grafir/exclude true}, or every non-excluded key). Optional Malli keys
+   become nullable input fields, registry references to other Malli-backed
+   input types become nested input objects, and :one-of? true declares
+   @oneOf.
+
+   The expanded definition carries :malli/explain, a function validating the
+   coerced input map against the Malli schema restricted to the exposed keys
+   (fields whose values GraphQL coercion already constrains, such as enums,
+   nested input objects, and custom-mapped types, are not re-validated here).
+   Returns {:type-def <expanded-type-def> :generated-types {<enum-kw> <enum-def>}}."
+  [type-name type-def {:keys [input-ref->gql-type] :as opts}]
+  (let [{:keys [ref-key entries explicit-fields exposed-keys]}
+        (select-exposed-entries type-name type-def opts "input object")
+        input-refs (set (keys input-ref->gql-type))
+        {:keys [mapped-fields generated-types]}
+        (map-exposed-fields type-name entries exposed-keys
+                            (assoc opts :ref->gql-type input-ref->gql-type))
+        one-of? (true? (:one-of? type-def))
+        mapped-fields (into {}
+                            (map (fn [[k f]]
+                                   (let [f (if one-of?
+                                             (update f :type unwrap-non-null)
+                                             f)]
+                                     [k (merge f (get explicit-fields k))])))
+                            mapped-fields)
+        extra-fields (into {}
+                           (remove (fn [[k _]] (contains? entries k)))
+                           explicit-fields)
+        final-fields (merge mapped-fields extra-fields)
+        validated-keys (filterv #(validatable-schema? (:schema (get entries %)) input-refs)
+                                exposed-keys)
+        ;; Every key whose final GraphQL field is nullable may be omitted or
+        ;; null after coercion (optional Malli keys, [:maybe T] values, @oneOf
+        ;; members, and nullable :fields overrides), so it is optional here.
+        optional-keys (into #{}
+                            (remove #(non-null-type? (get-in final-fields [% :type])))
+                            exposed-keys)
+        validation-schema (m/schema
+                            (into [:map]
+                                  (map (fn [k]
+                                         (let [{:keys [props schema]} (get entries k)
+                                               props (cond-> (or props {})
+                                                       (contains? optional-keys k) (assoc :optional true))]
+                                           (if (seq props)
+                                             [k props schema]
+                                             [k schema]))))
+                                  validated-keys))
+        explain-fn (explainer validation-schema)
+        validated-set (set validated-keys)]
+    (when (empty? final-fields)
+      (throw (ex-info (str "Malli input object " type-name
+                           " has no exposed fields after applying exclusions")
+                      {:grafir/error :empty-malli-object
+                       :type type-name
+                       :ref ref-key})))
+    {:type-def (-> type-def
+                   (assoc :kind :input-object
+                          :fields final-fields
+                          :malli/explain
+                          (fn [value]
+                            ;; An explicit null on a nullable field means the key
+                            ;; is absent for domain validation; keys not covered
+                            ;; by the restricted schema are left out.
+                            (explain-fn
+                              (into {}
+                                    (filter (fn [[k v]]
+                                              (and (contains? validated-set k)
+                                                   (not (and (nil? v) (contains? optional-keys k))))))
+                                    value))))
+                   (dissoc :expose :exclude))
+     :generated-types generated-types}))

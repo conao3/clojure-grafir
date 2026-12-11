@@ -159,6 +159,16 @@
             fdef))))))
 
 
+(defn- introspection-disabled-field?
+  "Returns true when fname is __schema or __type on the query root type and the
+   compiled schema disables introspection (:introspection? false). __typename
+   stays available per the GraphQL specification."
+  [vctx parent-type-kw fname]
+  (and (false? (:introspection? (:schema vctx)))
+       (contains? #{"__schema" "__type"} fname)
+       (= parent-type-kw (:query-type (:schema vctx)))))
+
+
 (defn- op-root-type
   [compiled-schema op-type]
   (case op-type
@@ -603,7 +613,8 @@
                               (str "Alias count exceeds maximum allowed limit of " max-aliases)
                               floc))))
             (validate-directives! vctx (:directives sel) :FIELD var-usages)
-            (if-let [fdef (lookup-field vctx parent-type-kw fname)]
+            (if-let [fdef (when-not (introspection-disabled-field? vctx parent-type-kw fname)
+                            (lookup-field vctx parent-type-kw fname))]
               (do
                 (validate-arguments! vctx (:arguments sel) (:args fdef)
                                      (str (name parent-type-kw) "." fname) floc var-usages)
@@ -627,7 +638,10 @@
                                        "' must have a selection of subfields")
                                   floc)))))
               (add-error! vctx
-                          (str "Cannot query field '" fname "' on type '" (name parent-type-kw) "'")
+                          (if (introspection-disabled-field? vctx parent-type-kw fname)
+                            (str "GraphQL introspection has been disabled, but the requested query contained the field \""
+                                 fname "\".")
+                            (str "Cannot query field '" fname "' on type '" (name parent-type-kw) "'"))
                           floc)))
 
           :inline-fragment

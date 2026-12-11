@@ -44,6 +44,22 @@
   10000)
 
 
+(def default-max-in-values
+  "Default upper bound on the number of values in an :in filter or argument."
+  1000)
+
+
+(def default-max-ilike-length
+  "Default upper bound on the length of an :ilike or :ilike-any pattern."
+  256)
+
+
+(def default-max-ilike-wildcards
+  "Default upper bound on the number of % and _ wildcards in an :ilike or
+   :ilike-any pattern."
+  10)
+
+
 (def ^:private op->sql
   {:= "="
    :!= "<>"
@@ -531,8 +547,30 @@
     (if (seq columns) columns [column])))
 
 
+(defn- check-in-values!
+  [vals max-in-values error-kw]
+  (let [max-in-values (or max-in-values default-max-in-values)]
+    (when (> (count vals) (long max-in-values))
+      (throw (bad-user-input (str "Operator :in accepts at most " max-in-values " values, got " (count vals))
+                             error-kw {:op :in :max-in-values max-in-values})))))
+
+
+(defn- check-ilike-pattern!
+  [^String pattern op max-ilike-length max-ilike-wildcards error-kw]
+  (let [max-len (or max-ilike-length default-max-ilike-length)
+        max-wild (or max-ilike-wildcards default-max-ilike-wildcards)
+        wildcards (count (filter #(or (= \% %) (= \_ %)) pattern))]
+    (when (> (.length pattern) (long max-len))
+      (throw (bad-user-input (str "Operator " op " pattern exceeds the maximum length of " max-len)
+                             error-kw {:op op :max-ilike-length max-len})))
+    (when (> wildcards (long max-wild))
+      (throw (bad-user-input (str "Operator " op " pattern exceeds the maximum of " max-wild " wildcards")
+                             error-kw {:op op :max-ilike-wildcards max-wild})))))
+
+
 (defn- compile-single-filter
-  [table-alias col op val pg-type {:keys [columns col-types error-kw]
+  [table-alias col op val pg-type {:keys [columns col-types error-kw max-in-values
+                                          max-ilike-length max-ilike-wildcards]
                                    :or {error-kw :invalid-filter}}]
   (when-not (contains? supported-filter-ops op)
     (throw (ex-info (str "Unsupported filter operator: " (pr-str op))
@@ -551,6 +589,7 @@
             (when-not (sequential? val)
               (throw (bad-user-input (str "Filter operator :in expects a list, got: " (pr-str val))
                                      error-kw {:op :in})))
+            (check-in-values! val max-in-values error-kw)
             (if (empty? val)
               false-sql
               {:sql (str col-sql " IN (" (str/join ", " (repeat (count val) "?")) ")")
@@ -567,7 +606,8 @@
                    (throw (bad-user-input (str "Filter operator :ilike-any expects a string, got: " (pr-str val))
                                           error-kw {:op :ilike-any}))
                    :else
-                   (let [cols (or (seq columns) [col])
+                   (let [_ (check-ilike-pattern! val :ilike-any max-ilike-length max-ilike-wildcards error-kw)
+                         cols (or (seq columns) [col])
                          parts (mapv #(str (types/quote-qualified table-alias %) " ILIKE ?") cols)]
                      {:sql (if (= 1 (count parts))
                              (first parts)
@@ -578,8 +618,11 @@
       (:< :<= :> :>= :ilike)
       (if (nil? val)
         false-sql
-        {:sql (str col-sql " " (get op->sql op) " ?")
-         :params [(enc val)]}))))
+        (do
+          (when (and (= :ilike op) (string? val))
+            (check-ilike-pattern! val :ilike max-ilike-length max-ilike-wildcards error-kw))
+          {:sql (str col-sql " " (get op->sql op) " ?")
+           :params [(enc val)]})))))
 
 
 (defn- normalize-input-key
@@ -587,10 +630,23 @@
   (if (string? k) (keyword k) k))
 
 
+(declare compile-filters*)
+
+
 (defn compile-filters
   "Compiles user filter arguments against schema-declared :pg/filters into
-   a vector of {:sql ... :params [...]} clauses in deterministic key order."
-  [filters-spec filter-args table-alias col-types]
+   a vector of {:sql ... :params [...]} clauses in deterministic key order.
+   limits ({:max-in-values :max-ilike-length :max-ilike-wildcards}, each
+   defaulting to the default-max-* values) bound :in lists and :ilike /
+   :ilike-any patterns."
+  ([filters-spec filter-args table-alias col-types]
+   (compile-filters filters-spec filter-args table-alias col-types nil))
+  ([filters-spec filter-args table-alias col-types limits]
+   (compile-filters* filters-spec filter-args table-alias col-types limits)))
+
+
+(defn- compile-filters*
+  [filters-spec filter-args table-alias col-types limits]
   (if (empty? filter-args)
     []
     (let [filter-args (into {} (map (fn [[k v]] [(normalize-input-key k) v])) filter-args)
@@ -603,7 +659,8 @@
           (let [{:keys [column columns op ops pg-type]} (normalize-filter-entry fk (get filters-spec fk))
                 eff-pg-type (or pg-type (get col-types column))
                 raw-val (get filter-args fk)
-                fopts {:columns columns :col-types col-types}]
+                fopts (merge (select-keys limits [:max-in-values :max-ilike-length :max-ilike-wildcards])
+                             {:columns columns :col-types col-types})]
             (cond
               ;; Explicit single operator declared on the filter spec
               (some? op)
@@ -649,6 +706,9 @@
                            :arg arg-key}))))
 
 
+(declare compile-arg-predicates*)
+
+
 (defn compile-arg-predicates
   "Compiles schema-declared :pg/args mappings against the coerced field args
    into WHERE clauses in deterministic key order.
@@ -658,7 +718,14 @@
    provided argument at all also matches nothing). An argument explicitly provided
    as null matches nothing (FALSE), so an optional key argument never
    degrades into an unfiltered query."
-  [args-spec args table-alias column-map col-types]
+  ([args-spec args table-alias column-map col-types]
+   (compile-arg-predicates args-spec args table-alias column-map col-types nil))
+  ([args-spec args table-alias column-map col-types limits]
+   (compile-arg-predicates* args-spec args table-alias column-map col-types limits)))
+
+
+(defn- compile-arg-predicates*
+  [args-spec args table-alias column-map col-types limits]
   (reduce
     (fn [clauses ak]
       (let [{:keys [column op pg-type required?]} (normalize-arg-spec ak (get args-spec ak))
@@ -670,7 +737,9 @@
           (not present?) (if required? (conj clauses false-sql) clauses)
           (nil? v) (conj clauses false-sql)
           :else (conj clauses (compile-single-filter table-alias db-col op v eff-pg-type
-                                                     {:error-kw :invalid-argument})))))
+                                                     (assoc (select-keys limits [:max-in-values :max-ilike-length
+                                                                                 :max-ilike-wildcards])
+                                                            :error-kw :invalid-argument))))))
     []
     (sort-by name (keys args-spec))))
 
@@ -914,8 +983,8 @@
   "Compiles :pg/args predicates. A to-one root lookup whose :pg/args emitted no
    predicate at all (every mapped argument omitted) matches nothing, so it
    never returns an arbitrary first row."
-  [arg-specs args table-alias column-map col-types root-one?]
-  (let [clauses (compile-arg-predicates arg-specs args table-alias column-map col-types)]
+  [arg-specs args table-alias column-map col-types root-one? limits]
+  (let [clauses (compile-arg-predicates arg-specs args table-alias column-map col-types limits)]
     (if (and root-one? (empty? clauses))
       [false-sql]
       clauses)))
@@ -926,7 +995,7 @@
    clauses (beyond any relation link), ORDER BY, and LIMIT/OFFSET params."
   [{:keys [pk pk-type columns row-authz ctx policies args arg-specs child?
            filters-spec filter sorts-spec sort cursor pagination max-offset
-           limit field-max offset cardinality col-types column-map connection?]}
+           limit field-max offset cardinality col-types column-map connection?] :as spec}
    table-alias]
   (let [all-col-types (build-col-types columns pk pk-type col-types)
         column-map (build-column-map columns column-map)
@@ -955,10 +1024,11 @@
 
                         (seq arg-specs)
                         (into (arg-clauses arg-specs args table-alias column-map all-col-types
-                                           (and (not child?) (not connection?) (= :one cardinality))))
+                                           (and (not child?) (not connection?) (= :one cardinality))
+                                           spec))
 
                         (seq filter)
-                        (into (compile-filters filters-spec filter table-alias all-col-types))
+                        (into (compile-filters filters-spec filter table-alias all-col-types spec))
 
                         (some? cursor)
                         (conj (compile-cursor-predicate cursor sort-info pk (or pk-type (get all-col-types pk)) table-alias)))]

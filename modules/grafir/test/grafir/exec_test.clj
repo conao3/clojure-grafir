@@ -178,3 +178,28 @@
            (exec/execute s "{ pets { name } }")))
     (is (= {:data {:birdThenDog [{:name "kiwi"} {:name "dog"}]}}
            (exec/execute s "{ birdThenDog { name } }")))))
+
+
+(deftest introspection-disabled-is-a-validation-error-test
+  (let [calls (atom 0)
+        s (schema/compile-schema
+            {:auth-mode :permissive
+             :introspection? false
+             :types {:Query {:fields {:hello {:type :String
+                                              :resolve (fn [_ _ _]
+                                                         (swap! calls inc)
+                                                         "world")}}}}})]
+    (testing "__schema is rejected during validation with no data and no step execution"
+      (let [res (exec/execute s "{ hello __schema { queryType { name } } }")]
+        (is (not (contains? res :data)))
+        (is (= 0 @calls))
+        (is (= 1 (count (:errors res))))
+        (is (= "GRAPHQL_VALIDATION_FAILED" (get-in res [:errors 0 :extensions :code])))
+        (is (re-find #"introspection has been disabled" (get-in res [:errors 0 :message])))))
+    (testing "__type is rejected during validation"
+      (let [res (exec/execute s "{ __type(name: \"Query\") { name } }")]
+        (is (not (contains? res :data)))
+        (is (= "GRAPHQL_VALIDATION_FAILED" (get-in res [:errors 0 :extensions :code])))))
+    (testing "__typename stays allowed"
+      (is (= {:data {:__typename "Query" :hello "world"}}
+             (exec/execute s "{ __typename hello }"))))))

@@ -79,6 +79,28 @@ Outer Clojure namespaces use idiomatic EDN maps and keywords. Before entering th
      - **Non-Null invariant and bubbling**: no `null` appears in a Non-Null slot; nulling or `denyError` on a Non-Null field propagates `null` up to the nearest nullable ancestor (or sets `dataNull = true`).
      - **Error recording**: `silentMask` emits 0 errors; `denyError` emits 1 error with the exact path.
 
+## Trusted Computing Base (TCB) and Proof Assumptions
+
+### Mechanically proved
+
+- `Grafir.Cycle` (`hasCycle_sound`, `hasCycle_complete`, `hasCycle_exact`, `acyclic_bound`): `hasCycle adj` is `true` exactly when `adj` has no topological ranking, so every cyclic fragment-spread or Non-Null input-object graph is rejected and every acyclic one accepted, and every walk in an accepted graph has at most `acyclicBound adj = adj.size` nodes.
+- `Grafir.Cost` (`costBound_sound`, `costBound_attained`, `costBound_mono`, `costBound_ge_self`, `costBound_leaf`): for every execution whose list lengths satisfy `lens[i] <= maxFactor`, the visited node count is at most `costBound`, the bound is reached by the all-maximum execution, and raising a limit never lowers it.
+- `Grafir.Shaper` (`shape_eq` and the `shape_*` properties): the linear-time `shape` equals the specification `shapeSpec`, and non-interference, internal field pruning, the Non-Null invariant and bubbling, and error recording hold for every input.
+- Every generated function called from Clojure has a `#assay` entry in `audit/` with zero `HOLE` findings (`leanassay`).
+
+### Preconditions the Clojure TCB must uphold
+
+The theorems speak about the flat arrays the kernel receives. These obligations sit outside the proofs and are checked by Clojure tests, `test.check` properties, the `graphql-js` oracle, and live PostgreSQL tests:
+
+- **Pre-order layout**: `grafir.kernel/lower-result` flattens result trees in pre-order, allocating each node's index before its children's, so every child index `c` of node `i` satisfies `i < c`. The Shaper follows only such edges, so an edge violating the layout would be silently dropped rather than shaped.
+- **Truthful field specs and decisions**: `FieldSpec.isNonNull` matches the field's GraphQL type, `FieldSpec.isInternal` carries the planner's `:internal?` flag, which is true exactly for the helper fields `grafir.plan` injects (`:requires` fields and adapter parent keys), and each `AuthDecision` reflects the static plan decision combined with the per-record evaluation of record-dependent rules (`[:self f]`, record-field operands, `[:record-fn f]`). The Shaper's guarantees hold relative to these inputs.
+- **List lengths bounded by `maxFactor`**: the executor fails every resolver, batch loader, or adapter list longer than the field's effective list max with `LIST_LIMIT_EXCEEDED` (and introspection lists are bounded by the schema-derived list max), which is the hypothesis of `costBound_sound`.
+- **Cost tree construction**: `grafir.plan` emits one cost node per selected field (and one item node per list nesting level and per injected helper field), so the bound counts every shaped node.
+- **Error path and extension merging**: lifting kernel errors back to GraphQL paths, merging executor field errors (masked exceptions, list limit errors), and applying `:deny-code` extensions happen in Clojure (`grafir.exec`), outside the Shaper proof.
+- **Input coercion and validation**: the lexer, parser, validator, and coercion rules are Clojure code checked against `graphql-js` by the differential oracle.
+- **SQL generation soundness**: `grafir-pg` compiles row rules, masks, filters, sorts, cursors, and per-parent Top-N into SQL; its correctness (including identifier validation and parameter binding) is tested against live PostgreSQL, not proved.
+- **`leanfran` codegen fidelity**: the generated Clojure under `grafir.generated.*` is trusted to implement the Lean definitions; `make check-generated` pins it to the Lean sources and `test.check` mirror tests exercise it.
+
 ## Schema Definition and Data-Source Adapter Contract
 
 ### Native EDN Schema (`grafir.schema.core`)
@@ -97,6 +119,8 @@ A schema map defines `:types`, `:scalars`, `:directives`, `:adapters`, `:auth-mo
 ```
 
 Type expressions use `:Int`, `:Float`, `:String`, `:Boolean`, `:ID`, named type keywords (`:User`), `[:non-null T]`, and `[:list T]`.
+
+`:enum-values` selects the coerced representation of enum input values: `:string` (default, `"ADMIN"`) or `:keyword` (`:ADMIN`). Enum literals, variables, variable defaults, and declared argument and input field `:default` values all follow the mode, so a `:default :ADMIN` and client input `ADMIN` reach resolvers as the same value. Declared defaults are normalized when arguments are coerced (enum names, list wrapping, keyword keys and nested field defaults of input objects); the compiled `:default` stays as declared, so introspection and the SDL printer render it as an enum literal.
 
 Field options include `:deny-code` (custom `extensions.code` for authorization denials), `:internal? true` (a helper field usable by `:requires` but hidden from queries, SDL, and introspection), and `:exposed? false` (hidden from clients). Arguments and input fields carry `:default` only when a default is declared (`:has-default? true`).
 
@@ -119,7 +143,9 @@ Operands are `:ctx/<k>` (execution context), `:arg/<k>` or `[:arg :k]` (coerced 
 
 ### Malli Schema Overlay (`grafir.schema.malli`)
 
-Objects specify `:malli/ref <registry-key>` and control exposed fields in one of four ways: `:expose [<kw> ...]` (allowlist; Malli fields configured under `:fields` are exposed automatically without repeating them in `:expose`), `:exclude [<kw> ...]` (denylist), Malli entry or schema metadata `{:grafir/exclude true}`, or omitting both `:expose` and `:exclude` to expose all non-excluded Malli map keys. Specifying both `:expose` and `:exclude`, referencing missing keys, or exposing/configuring an excluded key fails at compile time. Standard types map deterministically (`[:maybe T]` -> nullable, non-maybe -> `[:non-null T]`, `:string` -> `:String`, `:boolean` -> `:Boolean`, `:double` -> `:Float`, `:gql/int32` -> `:Int`, `:gql/id` -> `:ID`, `[:enum ...]` -> GraphQL enum, `[:vector T]` / `[:sequential T]` -> `[:list T]`). Callers may register custom `:type-mappers` (e.g. `:uuid` -> `:ID`, `:inst` -> `:DateTime`, unwrapping `:and` refinements). Any unmapped/unmappable exposed construct (`:map-of`, `:multi`, `:fn`, invalid enum names) fails at compile time.
+Objects specify `:malli/ref <registry-key>` and control exposed fields in one of four ways: `:expose [<kw> ...]` (allowlist; Malli fields configured under `:fields` are exposed automatically without repeating them in `:expose`), `:exclude [<kw> ...]` (denylist), Malli entry or schema metadata `{:grafir/exclude true}`, or omitting both `:expose` and `:exclude` to expose all non-excluded Malli map keys. Specifying both `:expose` and `:exclude`, referencing missing keys, or exposing/configuring an excluded key fails at compile time. Standard types map deterministically (`[:maybe T]` -> nullable, non-maybe -> `[:non-null T]`, `:string` -> `:String`, `:boolean` -> `:Boolean`, `:double` -> `:Float`, `:gql/int32` -> `:Int`, `:gql/id` -> `:ID`, `[:enum ...]` -> GraphQL enum, `[:vector T]` / `[:sequential T]` -> `[:list T]`). `[:re ...]` -> `:String`. Callers may register custom `:type-mappers` (e.g. `:uuid` -> `:ID`, `:inst` -> `:DateTime`, `:int` -> `:Int`, unwrapping `:and` refinements). Any unmapped/unmappable exposed construct (`:map-of`, `:multi`, `:fn`, invalid enum names) fails at compile time.
+
+An input type with `:kind :input-object` (or `:one-of? true`) and `:malli/ref` expands the Malli map into input object fields with the same exposure rules. Optional Malli keys become nullable input fields, references to other Malli-backed input types become nested input objects, and `:one-of? true` declares `@oneOf` (every field nullable). Object and input types may share one Malli ref; references resolve to the type of the same kind. The compiled input type keeps `:malli/ref` and a `:malli/explain` validator over the Malli map restricted to the exposed keys. After GraphQL literal or variable coercion (and before any step runs), the validator checks domain constraints such as `[:string {:min 1 :max 100}]`, `[:int {:min 0}]`, `[:re ...]`, and `:and` refinements. Only fields whose Malli schema bottoms out in a type with the coerced representation (`:string`, `:boolean`, `:double`, `:float`, `:int`, `:gql/int32`, `:gql/id`, `:re`, possibly inside `:maybe`, `:and`, `:vector`, or `:sequential`) are validated; enums, nested input objects (validated at their own level), and custom-mapped types such as `:uuid` rely on GraphQL coercion. An explicit `null` on an optional key counts as absent. An argument may also declare `:malli/schema`, validated against its coerced value. A failure is a public error with `extensions` `{:code "BAD_USER_INPUT" :argumentPath [...] :problems [{:path [...] :message "..."}]}` carrying humanized Malli messages, and the request returns `{:errors [...]}` without `:data`.
 
 ### GraphQL SDL Frontend and Printer (`grafir.schema.sdl`, `grafir.gql.sdl-printer`)
 
@@ -177,7 +203,13 @@ Two more optional protocols hook into execution without coupling grafir to any d
 
 `:plan/auth :status` is `:allowed`, `:partial` (some nullable root Query fields are statically denied and emit no steps, while allowed siblings plan normally), or `:denied` (a denied Non-Null root Query field, or any denied root Mutation field: zero steps). The cost tree adds one item node per list element at every list nesting level, so the Lean-verified `costBound` upper-bounds every shaped node, including scalar list items. The plan's metadata records the `ctx` it was planned for and its source; `execute` re-plans a pre-compiled plan passed with a different `ctx` (or rejects it with `PLAN_CTX_MISMATCH` when no source is recorded).
 
-Trusted Documents (`grafir.plan/trusted-store`) pre-registers approved documents by ID/SHA-256 hash and caches parsed/validated ASTs and static plans so production endpoints reject unregistered ad-hoc queries.
+Trusted Documents (`grafir.plan/trusted-store`) pre-registers approved documents by ID and SHA-256 hash. Each entry caches only request-independent structure: the parsed and validated AST, its operation list (`:trusted/operations`), and its fragment index (`:trusted/fragments`). `explain` and `execute` reuse them without parsing or validating again, then bind `ctx` and variables per request (operation selection, variable coercion, static authorization, and adapter steps), so no principal-specific decision or value is ever cached. `grafir.plan/find-trusted` looks up an entry without throwing.
+
+Coercion errors carry `extensions.argumentPath` starting at the argument (or variable) name, for example `["input" "address" "zip"]`.
+
+## Validation (`grafir.gql.validate`)
+
+With `:introspection? false`, selecting `__schema` or `__type` on the query root is a validation error (`GRAPHQL_VALIDATION_FAILED`, `{:errors [...]}` without `:data`, zero steps planned or run). `__typename` stays available. `:introspection-auth` depends on `ctx` and is enforced at plan time.
 
 ## Execution Model (`grafir.exec`)
 
@@ -193,9 +225,13 @@ Trusted Documents (`grafir.plan/trusted-store`) pre-registers approved documents
 
 `ring-handler` requires `Content-Type: application/json` or `application/graphql` on POST (HTTP 415 otherwise, which blocks simple cross-site form posts), enforces `:max-body-bytes` (default 1 MiB, HTTP 413) while reading the body, returns HTTP 500 for unexpected exceptions (including in `:context-fn`), and accepts `:adapter-ctx-fn (fn [request ctx])`, `:on-error`, and `:wrap-mutation`.
 
+- **Content negotiation**: the `Accept` header is parsed into media ranges with `q` values. `application/graphql-response+json` and `application/json` each take the `q` of their most specific matching range (exact, `application/*`, `*/*`); `q=0` excludes a type. The highest `q` wins, ties go to the more specific match and then to `application/graphql-response+json`, which is also the answer when `Accept` is missing or excludes both.
+- **Trusted Documents and APQ**: `documentId` resolves only through `:trusted-store` (`UNTRUSTED_DOCUMENT` otherwise). The Apollo APQ hash (`extensions.persistedQuery.sha256Hash`, from the POST body or the GET `extensions` parameter) resolves to a registered document; an unregistered hash falls back to the accompanying `query` unless `:trusted-only? true` (`UNTRUSTED_DOCUMENT`), and without a `query` it returns `PERSISTED_QUERY_NOT_FOUND`, the Apollo Client signal to resend with the full query.
+- **Batching**: with `:allow-batch? true` (default `false`) a POST JSON array of request objects is a batch of at most `:max-batch-size` operations (default `10`). An empty batch fails with HTTP 400 `BAD_USER_INPUT` and an oversized one with HTTP 400 `BATCH_LIMIT_EXCEEDED`. Every operation is planned before any runs; an operation whose planning fails keeps its error at its position, and the sum of `:plan/cost-bound` over the planned operations must not exceed `:max-cost` (HTTP 400 `COST_LIMIT_EXCEEDED`, nothing executed). Operations then execute in order under one shared `:timeout-ms` deadline, and the response is a JSON array of GraphQL responses in request order. `wrap-plan` attaches `:grafir/batch` and the summed `:grafir/cost-bound` for a batch and calls `:on-plan` once per planned operation.
+
 ## PostgreSQL Adapter (`modules/grafir-pg/`)
 
-`(grafir.pg.core/adapter opts)` accepts `:pg/datasource` (or `:datasource`), `:pg/consistent-read?`, `:max-offset` (default `10000`), and `:type-mappers`. The adapter implements `DataSourceAdapter`, `PlanningAdapter`, `FieldValueAdapter`, and `OperationAdapter`.
+`(grafir.pg.core/adapter opts)` accepts `:pg/datasource` (or `:datasource`), `:pg/consistent-read?`, `:max-offset` (default `10000`), `:max-in-values` (default `1000`), `:max-ilike-length` (default `256`), `:max-ilike-wildcards` (default `10`), and `:type-mappers`. The adapter implements `DataSourceAdapter`, `PlanningAdapter`, `FieldValueAdapter`, and `OperationAdapter`.
 
 ### Schema keys
 
@@ -209,13 +245,14 @@ Trusted Documents (`grafir.plan/trusted-store`) pre-registers approved documents
 | `:pg/args` | root or relation field | maps GraphQL arguments to predicates: `{:id :id}` or `{:id {:column :id :pg-type :uuid :op := :required? false}}` with ops `:= :!= :< :<= :> :>= :in :ilike` |
 | `:pg/filters`, `:pg/sorts` | list field | allowlisted `filter` and `sort` argument entries |
 | `:pg/pagination`, `:pg/max-offset` | list field | `:cursor`, `:offset`, or `:both` (default), and the maximum `offset` |
+| `:pg/max-in-values`, `:pg/max-ilike-length`, `:pg/max-ilike-wildcards` | root or relation field | per-field overrides of the adapter's client input limits |
 | `:pg/connection?` | connection field | Relay-style connection helper |
 
 Every argument of a SQL-backed `:pg` field (one without `:resolve` or `:batch-resolve`) must be a reserved argument (`filter`, `sort`, `cursor`, `after`, `limit`, `first`, `offset`) or be mapped by `:pg/args`; any other argument fails schema compilation, so an argument is never silently ignored. A `:pg/args` argument that is not provided omits its predicate (or matches nothing when `:required? true`); an argument explicitly provided as `null` matches nothing, so an optional key argument never degrades into an unfiltered query.
 
 ### Per-level batch SQL
 
-Root queries emit parameterized `SELECT ... FROM "table" ...`. Child relation steps emit `FROM unnest(?::...) WITH ORDINALITY AS _p(k, ord) CROSS JOIN LATERAL (SELECT ... FROM "child" WHERE ... ORDER BY ... LIMIT ? OFFSET ?)` so per-parent Top-N limits and deterministic ordering hold for every parent row. Many-to-many relations join through the declared join table inside the `LATERAL` subquery. A belongs-to relation uses `:pg/fk :id` with `:pg/parent-key` naming the parent's FK column (a field or an unexposed `:pg/columns` entry); the planner injects that key as an internal helper column, and the Verified Kernel Shaper prunes it.
+Root queries emit parameterized `SELECT ... FROM "table" ...`. Parent keys for child steps bind and group by their typed value under `:pg/parent-key-type`, so a Clojure parent resolver may return a key as a string (for example a UUID string, in any case) while the child relation uses `:uuid`: the batch result is keyed by each parent's exact key value, and a key that is not a valid value of the type matches no rows. Child relation steps emit `FROM unnest(?::...) WITH ORDINALITY AS _p(k, ord) CROSS JOIN LATERAL (SELECT ... FROM "child" WHERE ... ORDER BY ... LIMIT ? OFFSET ?)` so per-parent Top-N limits and deterministic ordering hold for every parent row. Many-to-many relations join through the declared join table inside the `LATERAL` subquery. A belongs-to relation uses `:pg/fk :id` with `:pg/parent-key` naming the parent's FK column (a field or an unexposed `:pg/columns` entry); the planner injects that key as an internal helper column, and the Verified Kernel Shaper prunes it.
 
 Column names and types resolve against the whole target type (every column field plus `:pg/columns`), not only the selected fields, so row rules over unselected camelCase fields (mapped by `:pg/column`) or unexposed columns always use the right DB name and type. Selected fields' `:requires` that name `:pg/columns` entries are fetched as helper columns.
 
@@ -225,6 +262,7 @@ Column names and types resolve against the whole target type (every column field
 - `sort` accepts `{by: F, dir: D}` (one-element lists too), `[F D]`, or `F`. Field names may be strings (GraphQL enum values) or keywords and match the `:pg/sorts` allowlist exactly, then case-insensitively; directions are case-insensitive.
 - `ORDER BY` puts the sort column first with `NULLS LAST` (both directions), then the primary key ascending. Keyset cursors (`{v, pk}`) continue with `(col > ? OR (col = ? AND pk > ?) OR col IS NULL)` (`<` for `DESC`), and a cursor whose `v` is `NULL` continues with `(col IS NULL AND pk > ?)`, so rows with NULL sort keys are never skipped.
 - `:pg/pagination` rejects `cursor`/`after` on `:offset` fields and `offset` on `:cursor` fields; `offset` above `:pg/max-offset` (field), `:max-offset` (adapter), or `10000` is rejected.
+- Client input limits: an `:in` filter or `:pg/args` `:in` list holds at most `:max-in-values` values, and an `:ilike` / `:ilike-any` pattern (filter or `:pg/args`) is at most `:max-ilike-length` characters with at most `:max-ilike-wildcards` `%` and `_` characters. Exceeding one is a public `BAD_USER_INPUT` error at plan time.
 - Client input errors (`:invalid-cursor`, `:invalid-limit`, `:invalid-offset`, `:invalid-sort`, `:invalid-filter`, `:invalid-argument`, `:offset-limit-exceeded`, `:pagination-mode-violation`, including values that fail PostgreSQL type encoding) are public errors with `extensions.code` `BAD_USER_INPUT`.
 
 ### Connections

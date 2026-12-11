@@ -25,6 +25,24 @@
 ;; Schema compile-time validation
 ;; ---------------------------------------------------------------------------
 
+(def ^:private input-limit-keys
+  "Per-field client input limit keys (:in list size and :ilike pattern bounds)."
+  [:pg/max-in-values :pg/max-ilike-length :pg/max-ilike-wildcards])
+
+
+(defn- validate-input-limit!
+  [k v context]
+  (when-not (and (int? v)
+                 (if (= :pg/max-ilike-wildcards k)
+                   (not (neg? (long v)))
+                   (pos? (long v))))
+    (throw (ex-info (str "Invalid " k " on " context ": must be a "
+                         (if (= :pg/max-ilike-wildcards k) "non-negative" "positive") " integer")
+                    {:grafir/error :invalid-input-limit
+                     :key k
+                     :value v}))))
+
+
 (defn- validate-table-spec!
   [table-spec]
   (if (map? table-spec)
@@ -379,7 +397,13 @@
                  :sorts-spec (:pg/sorts fmeta)
                  :arg-specs (:pg/args fmeta)
                  :pagination (:pg/pagination fmeta)
-                 :max-offset (or (:pg/max-offset fmeta) (:max-offset opts) pg-sql/default-max-offset)}
+                 :max-offset (or (:pg/max-offset fmeta) (:max-offset opts) pg-sql/default-max-offset)
+                 :max-in-values (or (:pg/max-in-values fmeta) (:max-in-values opts)
+                                    pg-sql/default-max-in-values)
+                 :max-ilike-length (or (:pg/max-ilike-length fmeta) (:max-ilike-length opts)
+                                       pg-sql/default-max-ilike-length)
+                 :max-ilike-wildcards (or (:pg/max-ilike-wildcards fmeta) (:max-ilike-wildcards opts)
+                                          pg-sql/default-max-ilike-wildcards)}
           connection?
           (assoc :connection? true
                  :has-previous? (boolean (or (:cursor args) (:after args)
@@ -421,6 +445,9 @@
                   :offset (or (:offset step-ctx) (:offset args))
                   :pagination (:pagination step-ctx)
                   :max-offset (or (:max-offset step-ctx) (:max-offset opts))
+                  :max-in-values (or (:max-in-values step-ctx) (:max-in-values opts))
+                  :max-ilike-length (or (:max-ilike-length step-ctx) (:max-ilike-length opts))
+                  :max-ilike-wildcards (or (:max-ilike-wildcards step-ctx) (:max-ilike-wildcards opts))
                   :cardinality (or (:cardinality step-ctx) :many)
                   :col-types (:col-types step-ctx)
                   :column-map (:column-map step-ctx)
@@ -731,6 +758,7 @@
               pg-row-authz (:pg/row-authz field-def)
               pg-args (:pg/args field-def)
               pg-max-offset (:pg/max-offset field-def)
+              pg-limits (select-keys field-def input-limit-keys)
               connection? (:pg/connection? field-def)
               field-args (or (:args field-def) {})
               resolver? (resolver-field? field-def)]
@@ -764,6 +792,8 @@
             (throw (ex-info (str "Invalid :pg/max-offset on " ctx-str ": must be a non-negative integer")
                             {:grafir/error :invalid-max-offset
                              :max-offset pg-max-offset})))
+          (doseq [[k v] pg-limits]
+            (validate-input-limit! k v ctx-str))
           (when (and (some? connection?) (not (boolean? connection?)))
             (throw (ex-info (str "Invalid :pg/connection? on " ctx-str ": must be a boolean")
                             {:grafir/error :invalid-connection-type})))
@@ -800,6 +830,7 @@
             (some? pg-args) (assoc :pg/args pg-args)
             (some? pg-pagination) (assoc :pg/pagination pg-pagination)
             (some? pg-max-offset) (assoc :pg/max-offset pg-max-offset)
+            (seq pg-limits) (merge pg-limits)
             (true? connection?) (assoc :pg/connection? true)
             (and (true? connection?) (int? (:max field-def))) (assoc :pg/page-max (:max field-def))
             (some? pg-row-authz) (assoc :pg/row-authz pg-row-authz))))))
@@ -823,6 +854,12 @@
       (pg-exec/execute-step (merge opts exec-ctx) step parent-rows))))
 
 
+(def ^:private adapter-limit-keys
+  {:max-in-values :pg/max-in-values
+   :max-ilike-length :pg/max-ilike-length
+   :max-ilike-wildcards :pg/max-ilike-wildcards})
+
+
 (defn make-adapter
   "Creates a PgAdapter instance implementing grafir.adapter/DataSourceAdapter.
 
@@ -832,6 +869,12 @@
                            READ READ ONLY snapshot (overridable per request
                            through :adapter-ctx)
    - :max-offset           default maximum :offset argument (10000)
+   - :max-in-values        default maximum values in an :in filter or
+                           :pg/args list (1000)
+   - :max-ilike-length     default maximum :ilike / :ilike-any pattern
+                           length (256)
+   - :max-ilike-wildcards  default maximum % and _ wildcards in an :ilike /
+                           :ilike-any pattern (10)
    - :type-mappers         custom PostgreSQL type encoders and decoders"
   ([]
    (make-adapter {}))
@@ -843,4 +886,7 @@
          (throw (ex-info ":max-offset must be a non-negative integer"
                          {:grafir/error :invalid-max-offset
                           :max-offset mo}))))
+     (doseq [[k field-k] adapter-limit-keys
+             :when (contains? opts k)]
+       (validate-input-limit! field-k (get opts k) "adapter options"))
      (->PgAdapter opts))))

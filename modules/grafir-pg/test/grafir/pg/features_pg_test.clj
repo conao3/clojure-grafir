@@ -469,3 +469,46 @@
     (let [t (:throwable (first @seen))]
       (is (= "42P01" (:sql-state (ex-data t))))
       (is (instance? java.sql.SQLException (ex-cause t))))))
+
+
+(deftest ^:integration string-uuid-parent-keys-live-test
+  (let [s (grafir/compile-schema
+            {:adapters {:pg (pg/adapter {:pg/datasource *ds*})}
+             :auth-mode :permissive
+             :types
+             {:Article {:kind :object
+                        :adapter :pg
+                        :pg/table :f_articles
+                        :pg/pk-type :uuid
+                        :pg/columns {:author_id :uuid}
+                        :fields {:id {:type [:non-null :ID] :pg/type :uuid}
+                                 :title {:type [:non-null :String] :pg/type :text}}}
+              :Writer {:kind :object
+                       :fields {:id {:type [:non-null :ID]}
+                                :articles {:type [:non-null [:list [:non-null :Article]]]
+                                           :max 10
+                                           :adapter :pg
+                                           :pg/fk :author_id
+                                           :pg/parent-key :id
+                                           :pg/parent-key-type :uuid
+                                           :args {:sort {:type :String}}
+                                           :pg/sorts {:title {:column :title}}}}}
+              :Query {:fields {:writers {:type [:non-null [:list [:non-null :Writer]]]
+                                         :resolve (fn [_ _ _]
+                                                    [{:id (str a-alice)}
+                                                     {:id a-bob}
+                                                     {:id (str/upper-case (str a-bob))}
+                                                     {:id "not-a-uuid"}
+                                                     {:id (str a-carol)}])}}}}})
+        res (grafir/execute s "{ writers { id articles(sort: \"title\") { title } } }")]
+    (testing "string UUID parent keys from a Clojure resolver match grafir-pg child rows"
+      (is (nil? (:errors res)))
+      (is (= [["A1" "A2" "A3" "A7"]
+              ["A4" "A5" "A6"]
+              ["A4" "A5" "A6"]
+              []
+              []]
+             (mapv #(mapv :title (:articles %)) (get-in res [:data :writers])))))
+    (testing "the response keeps each parent's exact key value"
+      (is (= [(str a-alice) (str a-bob) (str/upper-case (str a-bob)) "not-a-uuid" (str a-carol)]
+             (mapv :id (get-in res [:data :writers])))))))

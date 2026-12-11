@@ -243,3 +243,71 @@
         (is (= {:id :uuid :title :text} (:pg/field-types step)))
         (is (vector? (:pg/sql step)))
         (is (str/includes? (first (:pg/sql step)) "CROSS JOIN LATERAL"))))))
+
+
+(deftest client-input-limits-test
+  (let [spec {:table :users
+              :pk :id
+              :columns [{:field :id :column :id :pg-type :int8}
+                        {:field :name :column :name :pg-type :text}]
+              :filters-spec {:ids {:column :id :op :in :pg-type :int8}
+                             :name {:column :name :op :ilike :pg-type :text}
+                             :q {:columns [:name] :op :ilike-any}}
+              :arg-specs {:ids {:column :id :op :in :pg-type [:array :int8]}}
+              :field-max 10}
+        bad-input (fn [f]
+                    (try
+                      (f)
+                      nil
+                      (catch clojure.lang.ExceptionInfo e
+                        (when (true? (:grafir/public? (ex-data e)))
+                          (get-in (ex-data e) [:extensions :code])))))]
+    (testing ":in lists are bounded by :max-in-values (default 1000)"
+      (is (some? (pg/compile-root-select (assoc spec :filter {:ids (vec (range 1000))}))))
+      (is (= "BAD_USER_INPUT"
+             (bad-input #(pg/compile-root-select (assoc spec :filter {:ids (vec (range 1001))})))))
+      (is (= "BAD_USER_INPUT"
+             (bad-input #(pg/compile-root-select (assoc spec :max-in-values 2 :filter {:ids [1 2 3]})))))
+      (is (= "BAD_USER_INPUT"
+             (bad-input #(pg/compile-root-select (assoc spec :max-in-values 2 :args {:ids [1 2 3]}))))))
+    (testing ":ilike and :ilike-any patterns are bounded in length and wildcards"
+      (is (some? (pg/compile-root-select (assoc spec :filter {:name "%al_ce%"}))))
+      (is (= "BAD_USER_INPUT"
+             (bad-input #(pg/compile-root-select (assoc spec :filter {:name (apply str (repeat 257 "a"))})))))
+      (is (= "BAD_USER_INPUT"
+             (bad-input #(pg/compile-root-select (assoc spec :filter {:name (apply str (repeat 11 "%"))})))))
+      (is (= "BAD_USER_INPUT"
+             (bad-input #(pg/compile-root-select (assoc spec :filter {:q "a_b_c_d_e_f_g_h_i_j_k_"})))))
+      (is (= "BAD_USER_INPUT"
+             (bad-input #(pg/compile-root-select (assoc spec :max-ilike-length 3 :filter {:q "abcd"}))))))
+    (testing "adapter and field limits are validated at compile time"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"max-in-values"
+            (pg/adapter {:max-in-values 0})))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"max-ilike-length"
+            (schema/compile-schema
+              {:adapters {:pg (pg/adapter {})}
+               :auth-mode :permissive
+               :types {:User {:kind :object :adapter :pg :pg/table :users
+                              :fields {:id {:type [:non-null :ID] :pg/type :int8}}}
+                       :Query {:fields {:users {:type [:list :User] :adapter :pg
+                                                :pg/max-ilike-length -1}}}}}))))
+    (testing "field limits flow into planned SQL"
+      (let [s (schema/compile-schema
+                {:adapters {:pg (pg/adapter {:max-in-values 5})}
+                 :auth-mode :permissive
+                 :types {:UserFilter {:kind :input-object :fields {:ids {:type [:list :ID]}}}
+                         :User {:kind :object :adapter :pg :pg/table :users
+                                :fields {:id {:type [:non-null :ID] :pg/type :int8}}}
+                         :Query {:fields {:users {:type [:list :User] :adapter :pg
+                                                  :args {:filter {:type :UserFilter}}
+                                                  :pg/filters {:ids {:column :id :op :in}}
+                                                  :pg/max-in-values 2}
+                                          :allUsers {:type [:list :User] :adapter :pg
+                                                     :args {:filter {:type :UserFilter}}
+                                                     :pg/filters {:ids {:column :id :op :in}}}}}}})
+            explain (requiring-resolve 'grafir.plan/explain)]
+        (is (= "BAD_USER_INPUT"
+               (bad-input #(explain s "{ users(filter: {ids: [1, 2, 3]}) { id } }"))))
+        (is (some? (explain s "{ allUsers(filter: {ids: [1, 2, 3]}) { id } }")))
+        (is (= "BAD_USER_INPUT"
+               (bad-input #(explain s "{ allUsers(filter: {ids: [1, 2, 3, 4, 5, 6]}) { id } }"))))))))

@@ -29,6 +29,33 @@
        (ex-info message data)))))
 
 
+(defn check-domain!
+  "Runs a compiled domain validator (explain-fn returns nil when valid or a
+   vector of {:path [...] :message str} problems) on a coerced value. On
+   failure throws a public BAD_USER_INPUT coercion error whose argumentPath is
+   path and whose extensions carry the humanized :problems (each problem path
+   is prefixed with path). Returns value when valid."
+  [explain-fn value label path]
+  (if-let [problems (when (and (ifn? explain-fn) (some? value))
+                      (seq (explain-fn value)))]
+    (let [path (vec path)
+          problems (mapv (fn [p] (update p :path #(into path %))) problems)]
+      (throw (ex-info (str "Invalid value for " label ": "
+                           (apply str (interpose "; "
+                                                 (map (fn [{p :path msg :message}]
+                                                        (if (seq p)
+                                                          (str (apply str (interpose "." p)) " " msg)
+                                                          msg))
+                                                      problems))))
+                      {:grafir/error-kind :coercion
+                       :grafir/public? true
+                       :path path
+                       :extensions (cond-> {:code "BAD_USER_INPUT"
+                                            :problems problems}
+                                     (seq path) (assoc :argumentPath path))})))
+    value))
+
+
 (defn ast-type->edn
   "Converts a parser Type AST node to a Grafir EDN type expression.
    Passes already-normalized EDN type expressions through unchanged."
@@ -81,6 +108,15 @@
                                   :else (str v))))
                          vals)
       :else #{})))
+
+
+(defn- enum-result
+  "Returns the coerced representation of enum value name s: a keyword when the
+   schema declares :enum-values :keyword, otherwise the string (default)."
+  [schema s]
+  (if (= :keyword (:enum-values schema))
+    (keyword s)
+    s))
 
 
 (defn- one-of-input?
@@ -173,11 +209,14 @@
          coerce-input-value*)
 
 
+(declare normalize-default)
+
+
 (defn- resolve-field-default
   [schema field-type field-def path]
   (cond
     (contains? field-def :default)
-    (:default field-def)
+    (normalize-default schema field-type (:default field-def))
 
     (and (contains? field-def :default-value)
          (some? (:default-value field-def)))
@@ -228,7 +267,18 @@
                                path loc))))))
 
 
+(declare coerce-input-object-literal*)
+
+
 (defn- coerce-input-object-literal
+  [schema type-kw type-def ast-node variable-values path]
+  (check-domain! (:malli/explain type-def)
+                 (coerce-input-object-literal* schema type-kw type-def ast-node variable-values path)
+                 (str "input " (name type-kw))
+                 path))
+
+
+(defn- coerce-input-object-literal*
   [schema type-kw type-def ast-node variable-values path]
   (let [loc (:loc ast-node)]
     (when (not= (:kind ast-node) :object)
@@ -355,7 +405,7 @@
             (let [valid-vals (enum-value-set type-def)
                   v (:value ast-node)]
               (if (contains? valid-vals v)
-                v
+                (enum-result schema v)
                 (throw (coercion-error (str "Invalid enum value '" v "' for enum " (name type-expr))
                                        path loc))))
             (throw (coercion-error (str "Expected enum literal for " (name type-expr) ", got " (name (:kind ast-node)))
@@ -373,7 +423,9 @@
   ([schema type-expr ast-node]
    (coerce-literal* schema type-expr ast-node {} []))
   ([schema type-expr ast-node variable-values]
-   (coerce-literal* schema type-expr ast-node (or variable-values {}) [])))
+   (coerce-literal* schema type-expr ast-node (or variable-values {}) []))
+  ([schema type-expr ast-node variable-values path]
+   (coerce-literal* schema type-expr ast-node (or variable-values {}) (vec path))))
 
 
 ;; ---------------------------------------------------------------------------
@@ -410,7 +462,18 @@
       :else (throw (coercion-error (str "Expected ID value (String or Int), got " (pr-str value)) path)))))
 
 
+(declare coerce-input-object-value*)
+
+
 (defn- coerce-input-object-value
+  [schema type-kw type-def value path]
+  (check-domain! (:malli/explain type-def)
+                 (coerce-input-object-value* schema type-kw type-def value path)
+                 (str "input " (name type-kw))
+                 path))
+
+
+(defn- coerce-input-object-value*
   [schema type-kw type-def value path]
   (when-not (map? value)
     (throw (coercion-error (str "Expected input object map for " (name type-kw) ", got " (pr-str value))
@@ -493,7 +556,7 @@
             (let [v (name value)
                   valid-vals (enum-value-set type-def)]
               (if (contains? valid-vals v)
-                v
+                (enum-result schema v)
                 (throw (coercion-error (str "Invalid enum value '" v "' for enum " (name type-expr))
                                        path))))
             (throw (coercion-error (str "Expected enum value for " (name type-expr) ", got " (pr-str value))
@@ -543,6 +606,56 @@
                     :else acc))))
             {}
             variable-definitions)))
+
+
+;; ---------------------------------------------------------------------------
+;; Declared Default Normalization
+;; ---------------------------------------------------------------------------
+
+(defn normalize-default
+  "Normalizes a schema-declared :default value of type type-expr so it matches
+   the representation of coerced client input: enum values (declared as
+   keywords or strings) follow the schema's :enum-values mode, list defaults
+   are vectors, and input object defaults use keyword keys with nested field
+   defaults applied. Built-in and custom scalar values pass through unchanged,
+   so custom scalar parse functions never run on declared defaults."
+  [schema type-expr value]
+  (let [type-expr (ast-type->edn type-expr)]
+    (cond
+      (nil? value) nil
+      (non-null-type? type-expr) (normalize-default schema (second type-expr) value)
+
+      (list-type? type-expr)
+      (if (sequential? value)
+        (mapv #(normalize-default schema (second type-expr) %) value)
+        [(normalize-default schema (second type-expr) value)])
+
+      (contains? built-in-scalars type-expr) value
+
+      :else
+      (let [type-def (lookup-type schema type-expr)]
+        (case (:kind type-def)
+          :enum (if (or (keyword? value) (string? value))
+                  (enum-result schema (name value))
+                  value)
+          :input-object
+          (if (map? value)
+            (let [provided (into {} (map (fn [[k v]] [(name k) v])) value)]
+              (reduce-kv
+                (fn [acc field-name {:keys [key def]}]
+                  (let [field-type (ast-type->edn (:type def))]
+                    (cond
+                      (contains? provided field-name)
+                      (assoc acc key (normalize-default schema field-type (get provided field-name)))
+
+                      (and (has-default? def) (contains? def :default))
+                      (assoc acc key (normalize-default schema field-type (:default def)))
+
+                      :else acc)))
+                {}
+                (input-fields-map type-def)))
+            value)
+          value)))))
 
 
 ;; ---------------------------------------------------------------------------
