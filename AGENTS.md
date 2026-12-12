@@ -28,6 +28,9 @@ Choose the internal structure, IR shapes, and where to use Lean proofs or Clojur
 | `Grafir.Cycle.hasCycle`, `acyclicBound`, `step`, `reach` | `grafir.kernel` (fragment & input-object validation) | `hasCycle_sound`, `hasCycle_complete`, `hasCycle_exact`, `acyclic_bound`, `hasCycle_empty`, `hasCycle_self_loop`, `hasCycle_edge_back`, `hasCycle_no_edges` | `audit/Audit/Cycle.lean`: 15 mutants, 10 killed, 0 holes, 0 untested, 5 stillborn |
 | `Grafir.Cost.costBound`, `costWith` | `grafir.kernel` (`grafir.plan`) | `costBound_sound`, `costBound_attained`, `costBound_mono`, `costBound_ge_self`, `costBound_leaf` | `audit/Audit/Cost.lean`: 19 mutants, 13 killed, 0 holes, 0 untested, 6 stillborn |
 | `Grafir.Shaper.shape`, `nullTable`, `fillNull`, `nullStep`, `walkAcc`, `mkNodeFast` | `grafir.kernel` (`grafir.exec`) | `shape_eq` (`shape = shapeSpec`, the specification built from `nullAt`, `walk`, `mkNode`), `shape_non_interference`, `shape_internal_pruned`, `shape_non_null_invariant`, `shape_bubbling`, `shape_error_recording`, `shape_null_iff`, `shape_visible_iff`, `shape_children`, `shape_silentMask_no_error`, `shape_denyError_records_error`, `shape_non_null_records_error`, `shape_dataNull`, `shape_root_visible`, `shape_root_denied` | `audit/Audit/Shaper.lean`: 63 mutants, 45 killed, 0 holes, 0 untested, 5 timed out, 13 stillborn |
+| `Grafir.Batching.normalize`, `resolveBatch` | Lean model of `grafir.exec` read batching | `resolveBatch_eq`, `shape_resolveBatch_eq` | `audit/Audit/Batching.lean`: 12 mutants, 5 killed, 0 holes, 0 untested, 7 stillborn |
+
+The batching model is audited in Lean. Its runtime correspondence and loader contract are described in [docs/optimization.md](docs/optimization.md).
 
 ## Commands
 
