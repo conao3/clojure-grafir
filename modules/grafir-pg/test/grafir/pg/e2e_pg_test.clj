@@ -462,3 +462,17 @@
               mem-res (grafir/execute mem-schema query {:ctx ctx})]
           (is (nil? (:errors pg-res)))
           (is (= mem-res pg-res)))))))
+
+
+(deftest ^:integration analyze-counts-data-statements
+  (let [schema (make-pg-schema *ds* nil)
+        query "{ users { name posts(limit: 2) { title tags(limit: 2) { name } } } }"
+        ctx {:ctx/tenant-id "acme" :roles #{:member} :user-id u-bob}
+        plan (grafir/explain schema query {:ctx ctx})
+        active (grafir/analyze schema plan {:ctx ctx :timeout-ms 10000})
+        empty-result (grafir/analyze schema plan {:ctx (assoc ctx :ctx/tenant-id "empty")})]
+    (is (nil? (get-in active [:response :errors])))
+    (is (= 2 (count (get-in active [:response :data :users]))))
+    (is (= [1 1 1] (mapv :statements (:steps active))))
+    (is (= {:data {:users []}} (:response empty-result)))
+    (is (= [1 0 0] (mapv :statements (:steps empty-result))))))

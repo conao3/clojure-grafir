@@ -356,15 +356,22 @@
   value)
 
 
-(defn- step-event
-  [step kind level batch-size t0 error?]
-  (cond-> {:event :step
-           :step-id (:step/id step)
-           :step-kind kind
-           :level level
-           :batch-size batch-size
-           :duration-ms (elapsed-ms t0)}
-    error? (assoc :error? true)))
+(defn- emit-step!
+  [on-event step kind size t0 res-map]
+  (when (and on-event step)
+    (let [duration (- (now-ns) t0)
+          failures (count (remove :ok? (vals res-map)))]
+      (emit! on-event
+             (cond-> {:event :step
+                      :step-id (:step/id step)
+                      :step-kind kind
+                      :level (or (:step/level step) 0)
+                      :batch-size size
+                      :calls (if (= :resolve kind) size 1)
+                      :duration-ns duration
+                      :duration-ms (/ (double duration) 1000000.0)
+                      :error-count failures}
+               (pos? failures) (assoc :error? true))))))
 
 
 (defn- batch-lookup
@@ -414,25 +421,27 @@
                        (fn [acc [inst-idx _ _ fpath]]
                          (assoc acc inst-idx {:ok? false :value nil :error (mask-exception quiet t fpath step)}))
                        {}
-                       group)))
-        any-error? (fn [res-map] (boolean (some #(not (:ok? %)) (vals res-map))))]
+                       group)))]
     (check-deadline! deadline-ns)
     (cond
       ;; Meta introspection fields
       (:meta-field? first-sf)
-      (reduce
-        (fn [acc [inst-idx sf _ fpath concrete-type]]
-          (try
-            (let [v (case field-name
-                      :__typename (introspection/introspect-typename concrete-type)
-                      :__schema (introspection/introspect-schema schema ctx)
-                      :__type (introspection/introspect-type schema ctx (:name (:args sf)))
-                      nil)]
-              (assoc acc inst-idx {:ok? true :value v}))
-            (catch Exception t
-              (assoc acc inst-idx {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
-        {}
-        group)
+      (let [t0 (now-ns)
+            res-map (reduce
+                      (fn [acc [inst-idx sf _ fpath concrete-type]]
+                        (try
+                          (let [v (case field-name
+                                    :__typename (introspection/introspect-typename concrete-type)
+                                    :__schema (introspection/introspect-schema schema ctx)
+                                    :__type (introspection/introspect-type schema ctx (:name (:args sf)))
+                                    nil)]
+                            (assoc acc inst-idx {:ok? true :value v}))
+                          (catch Exception t
+                            (assoc acc inst-idx {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
+                      {}
+                      group)]
+        (emit-step! on-event step :introspection (count group) t0 res-map)
+        res-map)
 
       ;; DataSourceAdapter step
       (some? (:step/adapter step))
@@ -440,7 +449,9 @@
             parent-rows (mapv #(nth % 5) group)
             remaining (remaining-timeout-ms deadline-ns)
             exec-ctx (cond-> (merge ctx adapter-ctx)
-                       (some? remaining) (assoc :timeout-ms remaining))
+                       (some? remaining) (assoc :timeout-ms remaining)
+                       (fn? on-event) (assoc :grafir/on-statement
+                                             #(emit! on-event {:event :statement :step-id (:step/id step)})))
             res-map
             (try
               (let [raw-res (adapter/invoke-execute-step
@@ -472,8 +483,7 @@
                     group)))
               (catch Exception t
                 (fail-all t)))]
-        (emit! on-event (step-event step (:step/kind step) (:step/level step)
-                                    (count parent-rows) t0 (any-error? res-map)))
+        (emit-step! on-event step (:step/kind step) (count parent-rows) t0 res-map)
         res-map)
 
       ;; Clojure :batch-resolve loader
@@ -496,8 +506,7 @@
                   group))
               (catch Exception t
                 (fail-all t)))]
-        (emit! on-event (step-event step :batch-resolve (or (:step/level step) 0)
-                                    (count unique-parents) t0 (any-error? res-map)))
+        (emit-step! on-event step :batch-resolve (count unique-parents) t0 res-map)
         res-map)
 
       ;; Standard Clojure :resolve
@@ -515,8 +524,7 @@
                     (assoc acc inst-idx {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
               {}
               group)]
-        (emit! on-event (step-event step :resolve (or (:step/level step) 0)
-                                    (count group) t0 (any-error? res-map)))
+        (emit-step! on-event step :resolve (count group) t0 res-map)
         res-map)
 
       ;; Default map property lookup
@@ -839,7 +847,7 @@
             {:ok? true :value (check-list-max! sf fpath v) :ctx-updates ctx-updates})
           (catch Exception t
             {:ok? false :value nil :error (mask-exception ectx t fpath step)}))]
-    (emit! on-event (step-event step :mutation 0 1 t0 (not (:ok? outcome))))
+    (when on-event (emit-step! on-event step :mutation 1 t0 {0 outcome}))
     (if (:ok? outcome)
       (let [child-ectx (if (map? (:ctx-updates outcome))
                          (-> ectx
@@ -1208,6 +1216,7 @@
                           :error-count (count (:errors pre-result))})
          {:errors (:errors pre-result)})
        (let [p (:plan pre-result)
+             _ (when-let [observe (::observe-plan opts)] (observe p))
              op-type (get-in p [:plan/operation :type])
              root-type (get-in p [:plan/shape :root])
              root-fields (get-in p [:plan/shape :fields])

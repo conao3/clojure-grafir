@@ -3,6 +3,7 @@
    inspectable EDN execution plans, fail-closed authorization, per-level
    batching, and Lean-verified response shaping."
   (:require
+    [grafir.analysis :as analysis]
     [grafir.exec :as exec]
     [grafir.gql.sdl-printer :as sdl-printer]
     [grafir.http :as http]
@@ -70,6 +71,16 @@
    (exec/execute compiled-schema query))
   ([compiled-schema query opts]
    (exec/execute compiled-schema query opts)))
+
+
+(defn analyze
+  "Executes once, including mutations. Returns :response, :report (nil for
+   planning failures), total :duration-ns and :steps in plan order. Supports
+   the same inputs and options as execute, including :on-event."
+  ([compiled-schema query]
+   (analyze compiled-schema query nil))
+  ([compiled-schema query opts]
+   (analysis/analyze compiled-schema query opts)))
 
 
 (defn trusted-store

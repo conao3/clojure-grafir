@@ -76,9 +76,10 @@
 
 
 (defn- run-statement
-  [^Connection conn sql-vec timeout-ms]
+  [^Connection conn sql-vec timeout-ms on-statement]
   (let [sql (first sql-vec)
         bound-params (mapv #(types/bind-jdbc-param conn %) (rest sql-vec))]
+    (when on-statement (on-statement))
     (jdbc/execute! conn (into [sql] bound-params) (jdbc-opts timeout-ms))))
 
 
@@ -87,12 +88,12 @@
    to timeout-ms for this statement only: the previous transaction-local
    value is restored afterwards, so the caller's later statements in the same
    transaction never inherit grafir's budget."
-  [^Connection conn sql-vec timeout-ms]
+  [^Connection conn sql-vec timeout-ms on-statement]
   (let [previous (:v (jdbc/execute-one! conn ["SELECT current_setting('statement_timeout') AS v"]
                                         {:builder-fn rs/as-unqualified-maps}))]
     (jdbc/execute-one! conn ["SELECT set_config('statement_timeout', ?, true)" (str (long timeout-ms))])
     (try
-      (run-statement conn sql-vec timeout-ms)
+      (run-statement conn sql-vec timeout-ms on-statement)
       (finally
         (try
           (jdbc/execute-one! conn ["SELECT set_config('statement_timeout', ?, true)" (str previous)])
@@ -102,30 +103,30 @@
 
 
 (defn- run-on-connection
-  [^Connection conn sql-vec timeout-ms owned-tx?]
+  [^Connection conn sql-vec timeout-ms owned-tx? on-statement]
   (cond
     (or (nil? timeout-ms) owned-tx?)
-    (run-statement conn sql-vec timeout-ms)
+    (run-statement conn sql-vec timeout-ms on-statement)
 
     (not (.getAutoCommit conn))
-    (run-with-scoped-timeout conn sql-vec timeout-ms)
+    (run-with-scoped-timeout conn sql-vec timeout-ms on-statement)
 
     :else
     ;; A caller-supplied autocommit connection: SET LOCAL would not apply
     ;; outside a transaction, so rely on the JDBC statement timeout.
-    (run-statement conn sql-vec timeout-ms)))
+    (run-statement conn sql-vec timeout-ms on-statement)))
 
 
 (defn- run-on-datasource
-  [datasource sql-vec timeout-ms]
+  [datasource sql-vec timeout-ms on-statement]
   (if (nil? timeout-ms)
     (with-open [conn (jdbc/get-connection datasource)]
-      (run-statement conn sql-vec nil))
+      (run-statement conn sql-vec nil on-statement))
     ;; A short transaction scopes SET LOCAL statement_timeout to this
     ;; statement, so the pooled connection never keeps the setting.
     (jdbc/with-transaction [tx datasource]
                            (jdbc/execute! tx [(str "SET LOCAL statement_timeout = " (long timeout-ms))])
-                           (run-statement tx sql-vec timeout-ms))))
+                           (run-statement tx sql-vec timeout-ms on-statement))))
 
 
 (defn execute-sql
@@ -142,8 +143,8 @@
    (let [timeout-ms (validate-timeout-ms! (:timeout-ms opts))]
      (try
        (if (instance? Connection connectable)
-         (run-on-connection connectable sql-vec timeout-ms (true? (:owned-tx? opts)))
-         (run-on-datasource connectable sql-vec timeout-ms))
+         (run-on-connection connectable sql-vec timeout-ms (true? (:owned-tx? opts)) (:on-statement opts))
+         (run-on-datasource connectable sql-vec timeout-ms (:on-statement opts)))
        (catch SQLException e
          (mask-db-error! e))))))
 
@@ -225,6 +226,7 @@
                        (:pg/timeout-ms exec-ctx)
                        (:timeout-ms step))
         sql-opts {:timeout-ms timeout-ms
+                  :on-statement (:grafir/on-statement exec-ctx)
                   :owned-tx? (and (some? (:pg/tx exec-ctx))
                                   (true? (get exec-ctx owned-tx-key)))}
         field-types (or (:pg/field-types step) {})
