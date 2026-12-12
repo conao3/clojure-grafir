@@ -7,6 +7,7 @@
     [grafir.gql.sdl-printer :as sdl-printer]
     [grafir.http :as http]
     [grafir.plan :as plan]
+    [grafir.report :as report]
     [grafir.schema.core :as schema-core]
     [grafir.schema.sdl :as schema-sdl]))
 
@@ -38,6 +39,17 @@
    (plan/explain compiled-schema query))
   ([compiled-schema query opts]
    (plan/explain compiled-schema query opts)))
+
+
+(defn plan-report
+  "Builds a compact EDN review of an explain plan without executing it.
+   Each public field has a response :path (:* for each list index), a
+   :max-parents bound and the :null-at path for a field error ([] means
+   null data). Mutation children also show :rollback-null-at if a transaction
+   wrapper rolls back their root field. Steps appear only when planned.
+   Omits arguments, SQL, policy expressions and request context."
+  [plan]
+  (report/plan-report plan))
 
 
 (defn execute

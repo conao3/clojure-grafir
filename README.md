@@ -15,6 +15,7 @@
 </p>
 
 <p align="center">
+  <a href="#try-it-offline">Try it offline</a> |
   <a href="#quick-example">Quick Example</a> |
   <a href="#installation-depsedn">Installation</a> |
   <a href="#packages">Packages</a> |
@@ -29,6 +30,37 @@
 Grafir is an open-source GraphQL engine for JVM Clojure (`io.github.conao3/grafir` and `io.github.conao3/grafir-pg`). It compiles GraphQL operations into inspectable EDN execution plans before performing any I/O and executes them through a Lean 4 verified decision kernel compiled to Clojure via `leanfran`.
 
 **Primary Use Case:** A JVM Clojure backend engineer inspects a GraphQL operation's authorization predicates, execution steps, parameterized SQL, and static cost bound as plain EDN before executing any database query, catching authorization leaks and N+1 regressions in millisecond unit tests and pull-request diffs.
+
+## Try it offline
+
+How many times could a score resolver run for a leaderboard of 50 users? What disappears from the response if one score fails?
+
+Run the [demo](examples/plan_report.clj) from a checkout with the Clojure CLI. It needs no database or Lean installation. Every resolver throws if called. The report API is available on `master` and is not included in the 0.2.0 artifacts.
+
+```sh
+clojure -M examples/plan_report.clj
+```
+
+The demo plans `{ users(limit: 50) { id score } }` twice. Here is the score row from each plan.
+
+| Path | Step | Max parents | Null on error |
+|---|---|---:|---|
+| `["users" :* "score"]` | `:resolve` | 50 | `["users"]` |
+| `["users" :* "score"]` | `:batch-resolve` | 50 | `["users"]` |
+
+A regular resolver can run once per parent. The batch loader receives the distinct parents together. Both plans have the same response cost bound of 152 nodes. With `users: [User!]` and `score: Int!`, a single score error can null the whole list.
+
+The demo also plans `mutation { save { id detail } }`. A failed nullable `detail` normally leaves `id` visible. If a transaction wrapper rolls back the Non-Null `save` field on that error, the entire `data` value becomes null.
+
+Use the same [report](docs/architecture.md#offline-plan-reports) in a test to flag a particular resolver for review when its parent count grows.
+
+```clojure
+(let [report (grafir/plan-report (grafir/explain schema query))]
+  (assert (not-any? #(and (= [:User :score] (:field %))
+                          (= :resolve (:step %))
+                          (> (:max-parents %) 1))
+                    (:fields report))))
+```
 
 ## Quick Example
 

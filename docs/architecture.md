@@ -210,6 +210,20 @@ Trusted Documents (`grafir.plan/trusted-store`) pre-registers approved documents
 
 Coercion errors carry `extensions.argumentPath` starting at the argument (or variable) name, for example `["input" "address" "zip"]`.
 
+### Offline plan reports
+
+`(grafir.core/plan-report plan)` projects a v1 `explain` result into deterministic EDN for review. It reads the existing plan without invoking resolvers or adapters. The report includes the operation, depth, shaped-node cost bound, root authorization status and field checks. Check paths use the planner's convention of omitting list indices. A dynamic check still needs runtime data.
+
+Each entry in `:fields` describes one public selection in plan order.
+
+- `:field` identifies the schema field as `[parent-type field-name]`. The response `:path` preserves aliases and uses `:*` for each list index. Abstract selections can share paths. Local `:type-conditions` describe fragment constraints where present.
+- `:step` and `:step/id` refer to a scheduled step. Plain property reads have no step. A statically denied operation can retain a shape while all its steps are absent. `:batch?` marks batch loaders and adapter batch steps.
+- `:max-parents` multiplies the planned limits of all enclosing lists, including each dimension of nested lists. It bounds the parent positions for this selection under those limits. Actual calls depend on runtime data, authorization and batching. A resolver may do arbitrary work, so this cannot predict the number of database queries.
+- `:null-at` is the nearest nullable response position if the field itself fails under standard Non-Null propagation. An empty path means null root data. This describes one failure in isolation.
+- Mutation descendants also include `:rollback-null-at` when their root mutation step is present. It describes propagation if a `:wrap-mutation` transaction rolls back that root field. The report cannot determine whether a wrapper is installed or whether a write commits.
+
+Reports omit internal selections, argument maps, SQL, authorization expressions and request metadata. Operation names, aliases, schema names and derived limits remain visible. Review reports before sharing. The report is a Clojure projection tested against execution and is outside the Lean proofs.
+
 ## Validation (`grafir.gql.validate`)
 
 With `:introspection? false`, selecting `__schema` or `__type` on the query root is a validation error (`GRAPHQL_VALIDATION_FAILED`, `{:errors [...]}` without `:data`, zero steps planned or run) whose extensions are `{validationErrorCode: "INTROSPECTION_DISABLED", code: "GRAPHQL_VALIDATION_FAILED"}` and whose message is the schema's `:introspection-disabled-message` when set. `__typename` stays available. `:introspection-auth` depends on `ctx` and is enforced at plan time.

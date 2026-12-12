@@ -54,6 +54,15 @@
             steps (:plan/steps p)
             root-step (first steps)
             child-step (second steps)]
+        (testing "plan reports expose batch structure without SQL or bound filter values"
+          (let [report (grafir/plan-report p)
+                [root child] (filter :step (:fields report))]
+            (is (= :pg/root-select (:step root)))
+            (is (= :pg/batch-select (:step child)))
+            (is (true? (:batch? child)))
+            (is (= 5 (:max-parents child)))
+            (is (= 15 (:max-parents (last (:fields report)))))
+            (is (not (re-find #"SELECT|Alice|published|:pg/sql" (pr-str report))))))
         (is (= 2 (count steps)))
         (is (= :pg/root-select (:step/kind root-step)))
         (is (= :pg (:step/adapter root-step)))
