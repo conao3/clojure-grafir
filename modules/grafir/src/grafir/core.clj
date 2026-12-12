@@ -5,6 +5,7 @@
   (:require
     [grafir.analysis :as analysis]
     [grafir.exec :as exec]
+    [grafir.generics :as generics]
     [grafir.gql.sdl-printer :as sdl-printer]
     [grafir.http :as http]
     [grafir.plan :as plan]
@@ -17,6 +18,15 @@
   "Compiles and validates a native Clojure EDN schema definition."
   [schema-def]
   (schema-core/compile-schema schema-def))
+
+
+(defn business-error
+  "Return a declared typed business error as GraphQL data. On a root mutation,
+   {:rollback? true} asks :wrap-mutation to roll back and preserve this result."
+  ([type payload]
+   (generics/business-error type payload))
+  ([type payload opts]
+   (generics/business-error type payload opts)))
 
 
 (defn compile-sdl

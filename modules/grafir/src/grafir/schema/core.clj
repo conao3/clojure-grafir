@@ -9,6 +9,7 @@
   (:require
     [grafir.adapter :as adapter]
     [grafir.auth :as auth]
+    [grafir.generics :as generics]
     [grafir.kernel :as kernel]
     [grafir.schema.malli :as schema-malli]))
 
@@ -435,6 +436,7 @@
             adapter-key (if (contains? field-def :adapter)
                           (:adapter field-def)
                           (:adapter type-def))
+            result-type (::generics/result (get-in schema-opts [:all-types (unwrap-type t)]))
             base-field (cond-> {:name field-kw
                                 :type t
                                 :args args
@@ -445,6 +447,7 @@
                                 :on-deny on-deny
                                 :requires requires}
                          (some? list-max) (assoc :max list-max)
+                         (some? result-type) (assoc ::generics/result result-type)
                          (true? (:internal? field-def)) (assoc :internal? true)
                          (false? (:exposed? field-def)) (assoc :exposed? false)
                          (some? (or (:deny-code field-def) (:deny-code type-def)))
@@ -799,6 +802,10 @@
              :generated-types {}}
             raw-types)
           all-raw-types (merge generated-types expanded-types)
+          type-kinds (merge (zipmap builtin-scalar-names (repeat :scalar))
+                            (zipmap (keys (:scalars schema-def)) (repeat :scalar))
+                            (update-vals all-raw-types infer-type-kind))
+          all-raw-types (generics/expand-types all-raw-types type-kinds (hash-set query-type mutation-type))
           inferred-adapters (inferred-type-adapters adapters all-raw-types)
           schema-opts {:auth-mode auth-mode
                        :default-list-max default-list-max

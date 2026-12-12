@@ -10,6 +10,7 @@
   (:require
     [grafir.adapter :as adapter]
     [grafir.auth :as auth]
+    [grafir.generics :as generics]
     [grafir.gql.coerce :as coerce]
     [grafir.gql.parser :as parser]
     [grafir.gql.validate :as validate]
@@ -356,6 +357,11 @@
   value)
 
 
+(defn- read-result
+  [field sf path value]
+  (check-list-max! sf path (generics/read-value field value)))
+
+
 (defn- emit-step!
   [on-event step kind size t0 res-map]
   (when (and on-event step)
@@ -467,7 +473,7 @@
                         (assoc acc inst-idx
                                (try
                                  (let [pk (batch-parent-key-value ectx raw-res parent-type pk-field parent-val)]
-                                   {:ok? true :value (check-list-max! sf fpath (get raw-res pk))})
+                                   {:ok? true :value (read-result first-fdef sf fpath (get raw-res pk))})
                                  (catch Exception t
                                    {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                       {}
@@ -476,7 +482,7 @@
                     (fn [acc [inst-idx sf _ fpath]]
                       (assoc acc inst-idx
                              (try
-                               {:ok? true :value (check-list-max! sf fpath raw-res)}
+                               {:ok? true :value (read-result first-fdef sf fpath raw-res)}
                                (catch Exception t
                                  {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                     {}
@@ -499,7 +505,7 @@
                   (fn [acc [inst-idx sf _ fpath _ parent-val]]
                     (assoc acc inst-idx
                            (try
-                             {:ok? true :value (check-list-max! sf fpath (lookup parent-val))}
+                             {:ok? true :value (read-result first-fdef sf fpath (lookup parent-val))}
                              (catch Exception t
                                {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                   {}
@@ -519,7 +525,7 @@
                 (check-deadline! deadline-ns)
                 (try
                   (let [[v _] (unwrap-resolver-result (resolve-fn ctx args parent-val))]
-                    (assoc acc inst-idx {:ok? true :value (check-list-max! sf fpath v)}))
+                    (assoc acc inst-idx {:ok? true :value (read-result first-fdef sf fpath v)}))
                   (catch Exception t
                     (assoc acc inst-idx {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
               {}
@@ -533,8 +539,8 @@
         (fn [acc [inst-idx sf fdef fpath concrete-type parent-val]]
           (assoc acc inst-idx
                  (try
-                   {:ok? true :value (check-list-max! sf fpath (lookup-field-value ectx fdef concrete-type
-                                                                                   field-name parent-val))}
+                   {:ok? true :value (read-result fdef sf fpath (lookup-field-value ectx fdef concrete-type
+                                                                                    field-name parent-val))}
                    (catch Exception t
                      {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
         {}
@@ -558,6 +564,13 @@
     (cond
       (nil? val)
       (assoc base-meta :null? true)
+
+      ;; Reaching this point with a marker means that an ordinary list
+      ;; contained an undeclared business error. Never serialize its payload.
+      (generics/business-error? val)
+      (let [err (ex-info "Undeclared business error" {:grafir/error :undeclared-business-error})]
+        (vswap! field-errors assoc (vec path) (mask-exception ectx err path nil))
+        (assoc base-meta :null? true))
 
       ;; List type (handles nested lists too)
       (and (vector? inner) (= :list (first inner)))
@@ -843,8 +856,9 @@
                       ((:resolve fdef) ctx args nil)
 
                       :else nil)
-                [v ctx-updates] (unwrap-resolver-result raw)]
-            {:ok? true :value (check-list-max! sf fpath v) :ctx-updates ctx-updates})
+                [unwrapped ctx-updates] (unwrap-resolver-result raw)
+                [v rollback?] (generics/resolve-result fdef unwrapped)]
+            {:ok? true :value (check-list-max! sf fpath v) :ctx-updates ctx-updates :rollback? rollback?})
           (catch Exception t
             {:ok? false :value nil :error (mask-exception ectx t fpath step)}))]
     (when on-event (emit-step! on-event step :mutation 1 t0 {0 outcome}))
@@ -874,7 +888,7 @@
         (when (fn? (:wrap-mutation ectx))
           (doseq [err (:errors (kernel/shape-result {:children [spliced]}))]
             (vswap! field-errors update (:path err) #(or % err))))
-        {:node spliced :failed? (errors-under? @field-errors fpath)})
+        {:node spliced :failed? (errors-under? @field-errors fpath) :rollback? (:rollback? outcome)})
       (do
         (when-let [err (:error outcome)]
           (vswap! field-errors assoc fpath err))
@@ -908,7 +922,7 @@
                 run-field (fn [overrides]
                             (let [r (run-mutation-field ectx root-type-kw sf fdef overrides)]
                               (vreset! result r)
-                              (when (:failed? r)
+                              (when (or (:failed? r) (:rollback? r))
                                 (throw (ex-info "Mutation rolled back"
                                                 {:grafir/mutation-rollback true})))
                               (:node r)))
@@ -934,10 +948,12 @@
                     null-node)
 
                   (:failed? r) null-node
+                  (:rollback? r) (:node r)
                   :else node))
               (catch Exception t
                 (if (:grafir/mutation-rollback (ex-data t))
-                  null-node
+                  (let [r @result]
+                    (if (and (:rollback? r) (not (:failed? r))) (:node r) null-node))
                   (do
                     (when-not (contains? @field-errors fpath)
                       (vswap! field-errors assoc fpath (mask-exception ectx t fpath nil)))
@@ -953,8 +969,8 @@
    post-mutation selection set run inside (wrap-mutation ctx field-info thunk).
    The thunk takes an optional ctx-overrides map (for example an open transaction),
    and throws when the mutation or its selection set records an error, so a
-   wrapper such as next.jdbc/with-transaction rolls back. A rolled back field
-   resolves to null."
+   wrapper such as next.jdbc/with-transaction rolls back. A failed field resolves
+   to null. A typed business rollback preserves its successful selection."
   [ectx root-type-kw root-shape-fields]
   (loop [remaining (seq root-shape-fields)
          nodes []]

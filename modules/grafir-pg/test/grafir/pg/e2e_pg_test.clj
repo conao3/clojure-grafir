@@ -476,3 +476,29 @@
     (is (= [1 1 1] (mapv :statements (:steps active))))
     (is (= {:data {:users []}} (:response empty-result)))
     (is (= [1 0 0] (mapv :statements (:steps empty-result))))))
+
+
+(deftest ^:integration rollback-preserves-only-successfully-shaped-business-results
+  (let [schema (grafir/compile-schema
+                 {:types
+                  {:Query {:fields {:ping {:type :Boolean :resolve (constantly true)}}}
+                   :User {:fields {:name {:type :String}}}
+                   :Conflict {:fields {:message {:type [:non-null :String]}
+                                       :missing {:type [:non-null :String]}}}
+                   :Mutation
+                   {:fields {:rename
+                             {:type :User :errors [:Conflict] :auth :allow
+                              :resolve (fn [{:keys [tx]} _ _]
+                                         (jdbc/execute! tx ["UPDATE users SET name = 'changed' WHERE id = ?" u-alice])
+                                         (grafir/business-error :Conflict {:message "Already taken"}
+                                                                {:rollback? true}))}}}}})
+        opts {:wrap-mutation (fn [_ _ thunk] (jdbc/with-transaction [tx *ds*] (thunk {:tx tx})))}
+        run (fn [field]
+              (grafir/execute schema (str "mutation { a:rename { ... on Conflict { " field " } } }") opts))
+        alice #(get (jdbc/execute-one! *ds* ["SELECT name FROM users WHERE id = ?" u-alice]) :users/name)]
+    (is (= {:data {:a {:message "Already taken"}}} (run "message")))
+    (is (= "Alice" (alice)))
+    (let [res (run "lost:missing")]
+      (is (= {:a nil} (:data res)))
+      (is (= [["a" "lost"]] (mapv :path (:errors res)))))
+    (is (= "Alice" (alice)))))
