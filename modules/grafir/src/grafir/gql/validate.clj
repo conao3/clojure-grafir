@@ -85,8 +85,11 @@
   ([vctx message]
    (add-error! vctx message nil))
   ([vctx message loc]
+   (add-error! vctx message loc nil))
+  ([vctx message loc extensions]
    (let [err (cond-> {:message message}
-               loc (assoc :locations [loc]))
+               loc (assoc :locations [loc])
+               extensions (assoc :extensions extensions))
          errs (vswap! (:errors vctx) conj err)]
      (when (and (:max-errors vctx)
                 (>= (count errs) (long (:max-errors vctx))))
@@ -637,12 +640,16 @@
                                   (str "Field '" fname "' of type '" (name return-named)
                                        "' must have a selection of subfields")
                                   floc)))))
-              (add-error! vctx
-                          (if (introspection-disabled-field? vctx parent-type-kw fname)
-                            (str "GraphQL introspection has been disabled, but the requested query contained the field \""
-                                 fname "\".")
-                            (str "Cannot query field '" fname "' on type '" (name parent-type-kw) "'"))
-                          floc)))
+              (if (introspection-disabled-field? vctx parent-type-kw fname)
+                (add-error! vctx
+                            (or (:introspection-disabled-message (:schema vctx))
+                                (str "GraphQL introspection has been disabled, but the requested query contained the field \""
+                                     fname "\"."))
+                            floc
+                            {:validationErrorCode "INTROSPECTION_DISABLED"})
+                (add-error! vctx
+                            (str "Cannot query field '" fname "' on type '" (name parent-type-kw) "'")
+                            floc))))
 
           :inline-fragment
           (do

@@ -672,6 +672,7 @@
       (contains? b :auth-mode) (assoc :auth-mode (:auth-mode b))
       (contains? b :default-list-max) (assoc :default-list-max (:default-list-max b))
       (contains? b :introspection?) (assoc :introspection? (:introspection? b))
+      (contains? b :introspection-disabled-message) (assoc :introspection-disabled-message (:introspection-disabled-message b))
       (contains? b :enum-values) (assoc :enum-values (:enum-values b))
       (contains? b :introspection-auth) (assoc :introspection-auth (:introspection-auth b)))))
 

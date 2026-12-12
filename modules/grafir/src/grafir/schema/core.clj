@@ -727,6 +727,7 @@
                          (boolean (:introspection? schema-def))
                          true)
         introspection-auth (:introspection-auth schema-def)
+        introspection-disabled-message (:introspection-disabled-message schema-def)
         enum-values (or (:enum-values schema-def) :string)
         policies (or (:policies schema-def) {})
         adapters (or (:adapters schema-def) {})
@@ -946,6 +947,7 @@
          :default-list-max default-list-max
          :introspection? introspection?
          :introspection-auth introspection-auth
+         :introspection-disabled-message introspection-disabled-message
          :enum-values enum-values}))))
 
 
