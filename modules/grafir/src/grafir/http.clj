@@ -12,6 +12,7 @@
   (:require
     [clojure.data.json :as json]
     [clojure.string :as str]
+    [grafir.budget :as budget]
     [grafir.exec :as exec]
     [grafir.gql.parser :as parser]
     [grafir.gql.validate :as validate]
@@ -934,6 +935,8 @@
                        :extensions {:code "COST_LIMIT_EXCEEDED"
                                     :costBound total
                                     :maxCost max-cost}})))
+    (when (some? (:budget opts))
+      (budget/enforce! (keep :plan entries) (:budget opts)))
     (let [enriched (assoc request
                           :grafir/batch entries
                           :grafir/cost-bound total
@@ -977,7 +980,10 @@
     (if (contains? gql-req :batch)
       (compute-batch-plans schema opts request (:batch gql-req) ctx deadline-ns)
       (let [compiled-plan (try
-                            (plan-gql-request schema opts request gql-req ctx deadline-ns)
+                            (let [p (plan-gql-request schema opts request gql-req ctx deadline-ns)]
+                              (when (some? (:budget opts))
+                                (budget/enforce! [p] (:budget opts)))
+                              p)
                             (catch Exception t
                               (throw (ex-info (or (.getMessage t) "GraphQL request error")
                                               {::graphql-stage t ::ctx ctx}
@@ -1190,6 +1196,8 @@
    - :schema        compiled Grafir schema (required)
    - :trusted-store optional grafir.plan/trusted-store
    - :trusted-only? when true, reject ad-hoc queries not in :trusted-store
+   - :budget        limit :step-calls and :response-nodes across the batch,
+                    and :depth per operation
    - :max-cost      optional maximum allowed static cost bound (for a batch,
                     the sum over its operations)
    - :limits        optional DoS limits map
@@ -1298,6 +1306,11 @@
                                (contains? request :grafir/batch))
                          request
                          (compute-request-plan schema opts request))
+              _ (when (and (some? (:budget opts)) (identical? enriched request))
+                  (budget/enforce! (if-let [batch (:grafir/batch enriched)]
+                                     (keep :plan batch)
+                                     [(:grafir/plan enriched)])
+                                   (:budget opts)))
               ctx (or (:grafir/ctx enriched)
                       (when (fn? (:context-fn opts))
                         ((:context-fn opts) enriched))

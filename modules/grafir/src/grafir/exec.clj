@@ -10,6 +10,7 @@
   (:require
     [grafir.adapter :as adapter]
     [grafir.auth :as auth]
+    [grafir.budget :as budget]
     [grafir.generics :as generics]
     [grafir.gql.coerce :as coerce]
     [grafir.gql.parser :as parser]
@@ -1184,6 +1185,8 @@
                  (if (plan-ir? query-or-plan)
                    (let [p (guard-plan-ctx compiled-schema query-or-plan ctx deadline-ns)]
                      (plan/check-cost! (:plan/cost-bound p) max-cost)
+                     (when (some? (:budget opts))
+                       (budget/enforce! [p] (:budget opts)))
                      p)
                    (let [trusted? (and (map? query-or-plan) (contains? query-or-plan :trusted/id))
                          doc (cond
@@ -1215,6 +1218,7 @@
                                           :ctx ctx
                                           :limits limits
                                           :max-cost max-cost
+                                          :budget (:budget opts)
                                           :deadline-ns deadline-ns})]
                      (emit! on-event {:event :plan
                                       :duration-ms (elapsed-ms pl-t0)

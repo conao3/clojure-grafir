@@ -183,3 +183,25 @@
                   (seq fields) (assoc :fields fields)
                   order (assoc :mutation-order order))]
     (assoc changes :changed? (boolean (seq changes)))))
+
+
+(defn union-coverage
+  "Index selected unions by the same response identity as plan-diff. An
+   applicable selection of __typename alone carries no member payload."
+  [compiled plan]
+  (letfn [(payload?
+            [member child]
+            (and (not= :__typename (:field-name child))
+                 (not (:internal? child))
+                 (every? #(schema/subtype? compiled member %) (:type-conditions child))))
+          (project
+            [row field _ branches]
+            (let [named (schema/unwrap-type (:type field))
+                  t (schema/get-type compiled named)]
+              (when (= :union (:kind t))
+                (let [members (sort (:members t))]
+                  [(cond-> {:path (:path row)} (seq branches) (assoc :branches branches))
+                   {:type named
+                    :members (vec members)
+                    :unselected (filterv (fn [m] (not-any? #(payload? m %) (:children field))) members)}]))))]
+    (into {} (keep identity) (:fields (inspect-plan plan project)))))

@@ -4,12 +4,14 @@
    batching, and Lean-verified response shaping."
   (:require
     [grafir.analysis :as analysis]
+    [grafir.budget :as budget]
     [grafir.exec :as exec]
     [grafir.generics :as generics]
     [grafir.gql.sdl-printer :as sdl-printer]
     [grafir.http :as http]
     [grafir.plan :as plan]
     [grafir.report :as report]
+    [grafir.review :as review]
     [grafir.schema.core :as schema-core]
     [grafir.schema.sdl :as schema-sdl]))
 
@@ -74,6 +76,16 @@
   (report/plan-diff before after))
 
 
+(defn budget-report
+  "Check a plan against :response-nodes, :depth and :step-calls, or an
+   analysis against :step-calls and :sql-statements. Supply a measured
+   external request count as the third argument for :external-requests."
+  ([input limits]
+   (budget/budget-report input limits))
+  ([analysis limits external-requests]
+   (budget/budget-report analysis limits external-requests)))
+
+
 (defn execute
   "Executes a GraphQL query string, parsed AST, trusted document entry, or
    pre-compiled Plan IR against compiled-schema."
@@ -97,6 +109,16 @@
   "Builds an immutable Trusted Documents store indexed by doc-id and SHA-256 hash."
   [compiled-schema docs-map]
   (plan/trusted-store compiled-schema docs-map))
+
+
+(defn review-operations
+  "Review every operation in a baseline trusted-store against a candidate
+   schema. Supply :scenarios [{:label :guest :ctx {} :variables {}}] and
+   an optional static :budget. No operation is executed."
+  ([store candidate]
+   (review/review-operations store candidate {}))
+  ([store candidate opts]
+   (review/review-operations store candidate opts)))
 
 
 (defn ring-handler

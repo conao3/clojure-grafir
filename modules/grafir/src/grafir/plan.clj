@@ -8,6 +8,7 @@
   (:require
     [grafir.adapter :as adapter]
     [grafir.auth :as auth]
+    [grafir.budget :as budget]
     [grafir.gql.coerce :as coerce]
     [grafir.gql.parser :as parser]
     [grafir.gql.validate :as validate]
@@ -612,7 +613,11 @@
                      :step/response-key response-key
                      :step/args args
                      :step/path field-path})]
-              (vswap! steps assoc step-placeholder-idx step-map)))
+              (vswap! steps assoc step-placeholder-idx
+                      (cond-> step-map
+                        (and (or (:step/batch? step-map) (= :batch-resolve (:step/kind step-map)))
+                             (= :object (:kind (get all-types parent-type))))
+                        (assoc :step/concrete-parent? true)))))
 
           ;; Build shape field & cost node
           (let [factor (if (.startsWith ^String (name parent-type) "__")
@@ -696,7 +701,8 @@
    - :operation-name string operation name
    - :ctx            execution context map for static auth partial evaluation
    - :limits         DoS limits map {:max-doc-bytes :max-tokens :max-depth :max-aliases :max-errors}
-   - :max-cost       optional maximum allowed static cost bound"
+   - :max-cost       optional maximum allowed static cost bound
+   - :budget         limits for :response-nodes, :depth and :step-calls"
   ([compiled-schema query-or-ast]
    (explain compiled-schema query-or-ast nil))
   ([compiled-schema query-or-ast opts]
@@ -764,29 +770,33 @@
      (let [denied? @(:root-denied? pstate)
            final-steps (if denied?
                          []
-                         (vec (remove nil? @(:steps pstate))))]
-       (with-meta
-         {:plan/version 1
-          :plan/operation {:type op-type
-                           :name (:name op)}
-          :plan/cost-bound bound
-          :plan/depth (:max-depth planned)
-          :plan/auth {:status (cond
-                                denied? :denied
-                                @(:root-partial? pstate) :partial
-                                :else :allowed)
-                      :predicates @(:auth-predicates pstate)}
-          :plan/steps final-steps
-          :plan/shape {:root root-type-kw
-                       :fields (:shape-fields planned)}}
-         {:grafir/ctx (or ctx {})
-          :grafir/source (if trusted?
-                           query-or-ast
-                           {:trusted/id :prevalidated :ast doc})
-          :grafir/plan-opts {:variables variables
-                             :operation-name operation-name
-                             :limits limits
-                             :max-cost max-cost}})))))
+                         (vec (remove nil? @(:steps pstate))))
+           result (with-meta
+                    {:plan/version 1
+                     :plan/operation {:type op-type
+                                      :name (:name op)}
+                     :plan/cost-bound bound
+                     :plan/depth (:max-depth planned)
+                     :plan/auth {:status (cond
+                                           denied? :denied
+                                           @(:root-partial? pstate) :partial
+                                           :else :allowed)
+                                 :predicates @(:auth-predicates pstate)}
+                     :plan/steps final-steps
+                     :plan/shape {:root root-type-kw
+                                  :fields (:shape-fields planned)}}
+                    {:grafir/ctx (or ctx {})
+                     :grafir/source (if trusted?
+                                      query-or-ast
+                                      {:trusted/id :prevalidated :ast doc})
+                     :grafir/plan-opts {:variables variables
+                                        :operation-name operation-name
+                                        :limits limits
+                                        :max-cost max-cost
+                                        :budget (:budget opts)}})]
+       (when (some? (:budget opts))
+         (budget/enforce! [result] (:budget opts)))
+       result))))
 
 
 ;; ---------------------------------------------------------------------------
