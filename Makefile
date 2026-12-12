@@ -9,7 +9,14 @@ check-fast:
 	$(MAKE) check-lint
 	$(MAKE) check-clj
 
-check: check-fast test-oracle test-pg
+check: check-fast test-oracle test-pg check-examples
+
+.PHONY: check-examples bench
+check-examples:
+	clojure -M scripts/check-examples.clj README.md docs/plan-review.md
+
+bench:
+	clojure -J-Xms512m -J-Xmx512m -M bench/execute.clj 500 1000
 
 generate:
 	lake -d lean build --wfail

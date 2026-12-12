@@ -224,19 +224,25 @@ Each entry in `:fields` describes one public selection in plan order.
 
 Reports omit internal selections, argument maps, SQL, authorization expressions and request metadata. Operation names, aliases, schema names and derived limits remain visible. Review reports before sharing. The report is a Clojure projection tested against execution and is outside the Lean proofs.
 
+### Comparing two plans
+
+`grafir.core/plan-diff` compares v1 plans by response path and inherited fragment conditions. It ignores step numbering and query field order. It preserves root mutation order and reports changes to authorization summaries, node bounds, depth, batching and nullable boundaries. A matched selection that changes from a batch to an unbatched scheduled step carries `:batching-regression? true`. The [plan review guide](plan-review.md) shows how to check a specific operation in CI.
+
 ## Validation (`grafir.gql.validate`)
 
 With `:introspection? false`, selecting `__schema` or `__type` on the query root is a validation error (`GRAPHQL_VALIDATION_FAILED`, `{:errors [...]}` without `:data`, zero steps planned or run) whose extensions are `{validationErrorCode: "INTROSPECTION_DISABLED", code: "GRAPHQL_VALIDATION_FAILED"}` and whose message is the schema's `:introspection-disabled-message` when set. `__typename` stays available. `:introspection-auth` depends on `ctx` and is enforced at plan time.
 
 ## Execution Model (`grafir.exec`)
 
-1. Root Mutation fields execute serially in document order; each mutation field's returned selection set then runs via the level-by-level executor (receiving any `:grafir/ctx-updates` returned by the resolver). An optional `:wrap-mutation (fn [ctx field-info thunk])` wraps each root mutation field and its selection set; `(thunk overrides)` merges `overrides` (for example `{:pg/tx tx}`) into the context and throws when the field records an error, so a transaction wrapper rolls back and the field resolves to `null`.
+1. Root Mutation fields execute serially in document order; each mutation field's returned selection set then runs via the level-by-level executor (receiving any `:grafir/ctx-updates` returned by the resolver). An optional `:wrap-mutation (fn [ctx field-info thunk])` wraps each root mutation field and its selection set; `(thunk overrides)` merges `overrides` (for example `{:pg/tx tx}`) into the context and throws when the field records an error, so a transaction wrapper rolls back and the field resolves to `null`. The error keeps its original child path. When an error propagates to root data, execution stops before the next root write. Earlier commits remain in effect. A failure contained by a nullable boundary allows later fields to run.
 2. Read selections execute breadth-first by level. Sibling parents sharing `(type, field, normalized-args)` are batched into a single deduplicated call. A `:batch-resolve` result must be a map keyed by parent, `nil`, or a sequence with exactly one entry per unique parent; any other shape fails the field.
 3. List results from resolvers, batch loaders, and adapters larger than the field's effective list max fail with `LIST_LIMIT_EXCEEDED`, keeping the static cost bound sound.
 4. Request deadlines (`:timeout-ms`, with the remaining budget passed to each adapter step), cancellation (`Thread/interrupted` / deadline checks), and `:on-event` telemetry hooks wrap parse, plan, step execution (with `:error? true` on failure), and shaping.
 5. Unexpected exceptions (`Exception`, never JVM `Error`) are masked (`"Internal server error"`, `INTERNAL_SERVER_ERROR`) and reported to `:on-error (fn [{:keys [throwable path step phase]}])`; explicit domain errors (`ex-info` with `{:grafir/public? true :extensions ...}`) pass through cleanly.
 6. Errors carry `extensions.code`: `UNAUTHENTICATED` / `FORBIDDEN` (or the field's `:deny-code`) for static and runtime denials, `BAD_USER_INPUT` for coercion, `GRAPHQL_VALIDATION_FAILED` for validation, and `INTERNAL_SERVER_ERROR` for masked exceptions.
-7. Every raw result tree passes through `grafir.kernel/shape-result` (Verified Kernel Result Shaper).
+7. Every raw result tree passes through `grafir.kernel/shape-result` (Verified Kernel Result Shaper). The Clojure bridge freezes its request-local buffers into vectors before calling generated code.
+8. An execution-time `:max-cost` applies to precompiled plans too, including plans rebound to a different context. The budget check precedes resolver and adapter execution.
+9. Within a read level, instances sharing a selection and concrete type reuse the same field definitions and batch keys. Record authorization runs for each instance. See the [measurement procedure](performance.md).
 
 ## HTTP (`grafir.http`)
 
