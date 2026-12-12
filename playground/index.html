@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Grafir Playground</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell masthead-inner">
+      <a href="/" class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>grafir</a>
+      <span class="masthead-description">GraphQL execution workbench</span>
+      <span class="local"><span aria-hidden="true"></span>Loopback only</span>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="intro" aria-labelledby="title">
+      <h1 id="title">Grafir Playground</h1>
+      <p>Run a GraphQL query on a sample leaderboard, then inspect its execution plan, response, and PostgreSQL preview.</p>
+    </section>
+    <div class="workspace">
+      <section class="panel query-panel" aria-labelledby="query-title">
+        <div class="panel-header">
+          <h2 id="query-title">GraphQL query</h2>
+          <select id="example" aria-label="Load an example query">
+            <option value="summit">Summit league</option>
+            <option value="coast">Coast league</option>
+            <option value="variables">Variable defaults</option>
+          </select>
+        </div>
+        <div class="editor">
+          <pre id="lines" aria-hidden="true"></pre>
+          <textarea id="query" aria-labelledby="query-title" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+        </div>
+        <fieldset class="controls">
+          <legend class="visually-hidden">Execution options</legend>
+          <label class="setting">
+            <input id="batch" type="checkbox" checked>
+            <span><strong>Batch scores</strong><small>One load for all players</small></span>
+          </label>
+          <label class="setting">
+            <input id="nonNull" type="checkbox">
+            <span><strong>Non-Null score</strong><small>Missing score nulls the player</small></span>
+          </label>
+          <label class="setting">
+            <input id="staff" type="checkbox">
+            <span><strong>Staff access</strong><small>Read every private note</small></span>
+          </label>
+        </fieldset>
+        <div class="query-footer">
+          <button id="run" class="run" type="button"><span aria-hidden="true">▶</span> Run query</button>
+          <kbd title="Control or Command and Enter">Ctrl / ⌘ + Enter</kbd>
+          <span id="status" class="status" role="status">Ready</span>
+        </div>
+      </section>
+      <section class="panel plan-panel" aria-labelledby="plan-title">
+        <div class="panel-header"><h2 id="plan-title">Execution plan</h2><span id="auth" class="pill" hidden></span></div>
+        <div class="metrics">
+          <div><span>Cost bound</span><strong id="cost">—</strong></div>
+          <div><span>Score loader calls</span><strong id="calls">—</strong></div>
+          <div><span>Analysis time</span><strong id="time">—</strong></div>
+        </div>
+        <div id="plan" class="plan-content" tabindex="0" aria-label="Planned fields and measured resolver calls"></div>
+      </section>
+      <section class="panel response-panel" aria-labelledby="response-title">
+        <div class="panel-header"><h2 id="response-title">Response</h2><span id="response-state" class="pill" hidden></span></div>
+        <pre class="output" tabindex="0"><code id="response">Run a query to see the response.</code></pre>
+      </section>
+      <section class="panel sql-panel" aria-labelledby="sql-title">
+        <div class="panel-header"><h2 id="sql-title">PostgreSQL preview</h2><span class="pill">Offline</span></div>
+        <p class="sql-note">SQL is compiled against a matching schema. Score batching applies to the in-memory run.</p>
+        <div id="sql" class="sql-content" tabindex="0" aria-label="Generated SQL and bound parameters"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
