@@ -27,3 +27,20 @@ This table reports the median of each percentile across three fresh JVMs per rev
 The clearest difference was on the larger response. The three end-to-end medians for 100 rows were 3,923, 3,841 and 4,405 µs for the baseline and 3,331, 3,344 and 3,726 µs for the updated executor. The machine was shared. In the last updated run the 100-row end-to-end p99 reached 10,159 µs. The small-request tail and differences between separately warmed cases are especially sensitive to scheduling and JIT compilation.
 
 For a deployment decision, measure your own traffic mix, concurrency and backing services. Pair the [plan review](plan-review.md) with counters around real queries. A plan's cost bound measures shaped nodes and a loader can issue more than one query.
+
+## Grafir and Lacinia on the same query
+
+Run `nix develop -c make compare` to compare Grafir with Lacinia 1.3.0. The [comparison driver](../bench/compare.clj) compiles each schema once. Both engines receive the same GraphQL text for every call, with identical in-memory rows, map-backed fields and a per-parent rank resolver. Each engine must match the same full response before measurement. The benchmark excludes database calls, network traffic, JSON and HTTP. It measures neither the benefit of a batch loader nor throughput under concurrent clients.
+
+One driver thread alternates which engine goes first on every pair of requests. Each case gets 500 warm-ups and 1,000 timed calls per engine. The table reports p50 / p95 / p99 wall time in microseconds across three separate JVM launches on a shared Linux host with JDK 25.0.5.1, Clojure 1.12.7 and a 512 MiB fixed heap.
+
+| Launch | Rows | Grafir | Lacinia |
+|---:|---:|---:|---:|
+| 1 | 1 | 559 / 746 / 1,513 | 576 / 1,896 / 3,401 |
+| 1 | 100 | 3,748 / 5,412 / 8,068 | 1,200 / 3,296 / 7,326 |
+| 2 | 1 | 666 / 1,823 / 5,930 | 1,841 / 7,090 / 13,331 |
+| 2 | 100 | 7,499 / 25,095 / 40,221 | 3,128 / 12,836 / 21,283 |
+| 3 | 1 | 677 / 3,925 / 9,813 | 2,684 / 11,019 / 18,819 |
+| 3 | 100 | 11,253 / 39,050 / 57,290 | 4,428 / 18,048 / 31,943 |
+
+Lacinia completed the 100-row query faster at the median in all three runs. The one-row medians were close in the first run. Other builds were running on this machine and timing varied substantially between launches. Reproduce on an idle host with a representative query mix before drawing conclusions about a deployment.
