@@ -675,6 +675,19 @@
     (mapv by-key order)))
 
 
+(defn- prepare-fields
+  "Resolve type conditions and field definitions once per selection and
+   concrete type. Neither record data nor authorization decisions are cached."
+  [all-types concrete-type shape-fields]
+  (let [applicable (->> shape-fields
+                        (filter #(type-matches-conditions? all-types concrete-type %))
+                        (merge-applicable-shape-fields))]
+    (mapv (fn [sf]
+            [sf (lookup-schema-field-def all-types concrete-type sf)
+             [(:step/id sf) concrete-type (:parent-type sf) (:field-name sf) (:args sf) (:meta-field? sf)]])
+          applicable)))
+
+
 (defn- execute-instances-level-by-level
   "Executes a vector of object instances at the current level, batching all
    sibling field resolutions across instances before recursing to the next level.
@@ -684,103 +697,96 @@
     {}
     (let [{:keys [schema all-types ctx field-errors]} ectx
           ;; Step 1: Determine applicable shape fields & auth decisions per instance
-          inst-fields (volatile! {})
+          prepared (java.util.IdentityHashMap.)
           batch-groups (volatile! {})
-          batch-order (volatile! [])]
-      (doseq [{:keys [id parent-val concrete-type path shape-fields]} instances]
-        (let [applicable (->> shape-fields
-                              (filter #(type-matches-conditions? all-types concrete-type %))
-                              (merge-applicable-shape-fields))
-              decisions (mapv (fn [sf]
-                                (let [fdef (lookup-schema-field-def all-types concrete-type sf)
-                                      decision (eval-dynamic-auth schema ctx parent-val sf fdef)
-                                      fpath (conj path (:response-name sf))]
-                                  (when (= :allow decision)
-                                    (let [bkey [(:step/id sf) concrete-type (:parent-type sf) (:field-name sf) (:args sf) (:meta-field? sf)]]
-                                      (when-not (contains? @batch-groups bkey)
-                                        (vswap! batch-order conj bkey))
-                                      (vswap! batch-groups update bkey (fnil conj [])
-                                              [id sf fdef fpath concrete-type parent-val])))
-                                  {:sf sf
-                                   :field-def fdef
-                                   :decision decision
-                                   :path fpath}))
-                              applicable)]
-          (vswap! inst-fields assoc id decisions)))
+          batch-order (volatile! [])
+          inst-fields
+          (mapv
+            (fn [{:keys [id parent-val concrete-type path shape-fields]}]
+              (check-deadline! (:deadline-ns ectx))
+              (let [by-type (.get prepared shape-fields)
+                    fields (or (get by-type concrete-type)
+                               (let [fields (prepare-fields all-types concrete-type shape-fields)]
+                                 (.put prepared shape-fields (assoc by-type concrete-type fields))
+                                 fields))]
+                (mapv (fn [[sf fdef bkey]]
+                        (let [decision (eval-dynamic-auth schema ctx parent-val sf fdef)
+                              fpath (conj path (:response-name sf))]
+                          (when (= :allow decision)
+                            (when-not (contains? @batch-groups bkey)
+                              (vswap! batch-order conj bkey))
+                            (vswap! batch-groups update bkey (fnil conj [])
+                                    [id sf fdef fpath concrete-type parent-val]))
+                          [sf fdef bkey decision fpath]))
+                      fields)))
+            instances)
+          ;; Step 2: Keep each group's result indexed by instance. Re-keying every
+          ;; result by [instance group] would copy the full result map again.
+          resolved-values
+          (reduce (fn [acc bkey]
+                    (assoc acc bkey (execute-batch-group! ectx (get @batch-groups bkey))))
+                  {}
+                  @batch-order)
+          ;; Step 3: Build raw nodes for this level and collect next-level instances
+          child-collector (volatile! [])
+          level-nodes-by-id
+          (reduce
+            (fn [acc {:keys [id]}]
+              (let [entries (nth inst-fields id)
+                    nodes (mapv (fn [[sf field-def bkey decision path]]
+                                  (let [rkey (:response-key sf)
+                                        internal? (boolean (:internal? sf))
+                                        non-null? (boolean (:non-null? sf))]
+                                    (case decision
+                                      :mask
+                                      {:name rkey
+                                       :non-null? non-null?
+                                       :internal? internal?
+                                       :auth :mask
+                                       :null? true}
 
-      ;; Step 2: Execute each batch group once
-      (let [resolved-values
-            (reduce
-              (fn [acc bkey]
-                (let [group (get @batch-groups bkey)
-                      group-results (execute-batch-group! ectx group)]
-                  (reduce-kv (fn [a inst-idx res]
-                               (assoc a [inst-idx bkey] res))
-                             acc
-                             group-results)))
-              {}
-              @batch-order)
-            ;; Step 3: Build raw nodes for this level and collect next-level instances
-            child-collector (volatile! [])
-            level-nodes-by-id
-            (reduce
-              (fn [acc {:keys [id concrete-type]}]
-                (let [entries (get @inst-fields id)
-                      nodes (mapv (fn [{:keys [sf decision path field-def]}]
-                                    (let [rkey (:response-key sf)
-                                          internal? (boolean (:internal? sf))
-                                          non-null? (boolean (:non-null? sf))]
-                                      (case decision
-                                        :mask
+                                      :deny
+                                      (do
+                                        (record-deny! ectx path field-def)
                                         {:name rkey
                                          :non-null? non-null?
                                          :internal? internal?
-                                         :auth :mask
-                                         :null? true}
+                                         :auth :deny
+                                         :null? true})
 
-                                        :deny
-                                        (do
-                                          (record-deny! ectx path field-def)
-                                          {:name rkey
-                                           :non-null? non-null?
-                                           :internal? internal?
-                                           :auth :deny
-                                           :null? true})
-
-                                        :allow
-                                        (let [bkey [(:step/id sf) concrete-type (:parent-type sf) (:field-name sf) (:args sf) (:meta-field? sf)]
-                                              res (get resolved-values [id bkey])]
-                                          (if (:ok? res)
-                                            (build-value-node
-                                              ectx (:type sf) (:value res)
-                                              {:name rkey
-                                               :internal? internal?
-                                               :auth :allow
-                                               :list-max (:list-max sf)
-                                               :shape-children (:children sf)}
-                                              path
-                                              child-collector)
-                                            (do
-                                              (when-let [err (:error res)]
-                                                (vswap! field-errors assoc (vec path) err))
-                                              {:name rkey
-                                               :non-null? non-null?
-                                               :internal? internal?
-                                               :auth :allow
-                                               :null? true}))))))
-                                  entries)]
-                  (assoc acc id nodes)))
-              {}
-              instances)
-            next-instances @child-collector
-            resolved-children (if (seq next-instances)
-                                (execute-instances-level-by-level ectx next-instances)
-                                {})]
-        ;; Step 4: Splice resolved children into this level's nodes
-        (reduce-kv (fn [acc id nodes]
-                     (assoc acc id (mapv #(splice-resolved-children % resolved-children) nodes)))
-                   {}
-                   level-nodes-by-id)))))
+                                      :allow
+                                      (let [res (get (get resolved-values bkey) id)]
+                                        (if (:ok? res)
+                                          (build-value-node
+                                            ectx (:type sf) (:value res)
+                                            {:name rkey
+                                             :internal? internal?
+                                             :auth :allow
+                                             :list-max (:list-max sf)
+                                             :shape-children (:children sf)}
+                                            path
+                                            child-collector)
+                                          (do
+                                            (when-let [err (:error res)]
+                                              (vswap! field-errors assoc (vec path) err))
+                                            {:name rkey
+                                             :non-null? non-null?
+                                             :internal? internal?
+                                             :auth :allow
+                                             :null? true}))))))
+                                entries)]
+                (assoc acc id nodes)))
+            {}
+            instances)
+          next-instances @child-collector
+          resolved-children (if (seq next-instances)
+                              (execute-instances-level-by-level ectx next-instances)
+                              {})]
+      ;; Step 4: Splice resolved children into this level's nodes
+      (reduce-kv (fn [acc id nodes]
+                   (assoc acc id (mapv #(splice-resolved-children % resolved-children) nodes)))
+                 {}
+                 level-nodes-by-id))))
 
 
 ;; ---------------------------------------------------------------------------
@@ -803,7 +809,7 @@
    ctx-overrides (from a :wrap-mutation hook, such as an open transaction) are merged
    into ctx and adapter-ctx. Returns {:node raw-node :failed? bool}."
   [ectx root-type-kw sf fdef ctx-overrides]
-  (let [{:keys [on-event steps-by-id field-errors deny-codes]} ectx
+  (let [{:keys [on-event steps-by-id field-errors]} ectx
         ectx (if (map? ctx-overrides)
                (-> ectx
                    (update :ctx merge ctx-overrides)
@@ -855,19 +861,79 @@
                                 (execute-instances-level-by-level child-ectx next-instances)
                                 {})
             spliced (splice-resolved-children node resolved-children)]
-        {:node spliced
-         ;; A field fails when it recorded an error, or when shaping its
-         ;; subtree yields an error (a runtime denial or a Non-Null null).
-         :failed? (boolean
-                    (or (errors-under? @field-errors fpath)
-                        (and (fn? (:wrap-mutation ectx))
-                             (or (and deny-codes (errors-under? @deny-codes fpath))
-                                 (seq (:errors (kernel/shape-result {:children [spliced]})))))))})
+        ;; A rollback replaces the subtree with null. Save its original error
+        ;; paths first, keeping explicit resolver errors over kernel diagnostics.
+        (when (fn? (:wrap-mutation ectx))
+          (doseq [err (:errors (kernel/shape-result {:children [spliced]}))]
+            (vswap! field-errors update (:path err) #(or % err))))
+        {:node spliced :failed? (errors-under? @field-errors fpath)})
       (do
         (when-let [err (:error outcome)]
           (vswap! field-errors assoc fpath err))
         {:node {:name rkey :non-null? non-null? :internal? internal? :auth :allow :null? true}
          :failed? true}))))
+
+
+(defn- execute-mutation-root
+  [ectx root-type-kw sf]
+  (let [{:keys [schema all-types ctx deadline-ns field-errors wrap-mutation]} ectx]
+    (check-deadline! deadline-ns)
+    (let [rkey (:response-key sf)
+          fpath [(:response-name sf)]
+          non-null? (boolean (:non-null? sf))
+          internal? (boolean (:internal? sf))
+          fdef (lookup-schema-field-def all-types root-type-kw sf)
+          decision (eval-dynamic-auth schema ctx nil sf fdef)]
+      (case decision
+        :mask
+        {:name rkey :non-null? non-null? :internal? internal? :auth :mask :null? true}
+
+        :deny
+        (do
+          (record-deny! ectx fpath fdef)
+          {:name rkey :non-null? non-null? :internal? internal? :auth :deny :null? true})
+
+        :allow
+        (if-not (fn? wrap-mutation)
+          (:node (run-mutation-field ectx root-type-kw sf fdef nil))
+          (let [result (volatile! nil)
+                run-field (fn [overrides]
+                            (let [r (run-mutation-field ectx root-type-kw sf fdef overrides)]
+                              (vreset! result r)
+                              (when (:failed? r)
+                                (throw (ex-info "Mutation rolled back"
+                                                {:grafir/mutation-rollback true})))
+                              (:node r)))
+                thunk (fn
+                        ([] (run-field nil))
+                        ([overrides] (run-field overrides)))
+                field-info {:type root-type-kw
+                            :field (:field-name sf)
+                            :response-key rkey
+                            :path fpath
+                            :args (:args sf)}
+                null-node {:name rkey :non-null? non-null? :internal? internal? :auth :allow :null? true}]
+            (try
+              (let [node (wrap-mutation ctx field-info thunk)
+                    r @result]
+                (cond
+                  (nil? r)
+                  (do
+                    (vswap! field-errors assoc fpath
+                            (mask-exception ectx (ex-info ":wrap-mutation did not call its thunk"
+                                                          {:grafir/error-kind :wrap-mutation})
+                                            fpath nil))
+                    null-node)
+
+                  (:failed? r) null-node
+                  :else node))
+              (catch Exception t
+                (if (:grafir/mutation-rollback (ex-data t))
+                  null-node
+                  (do
+                    (when-not (contains? @field-errors fpath)
+                      (vswap! field-errors assoc fpath (mask-exception ectx t fpath nil)))
+                    null-node))))))))))
 
 
 (defn- execute-mutations-serially
@@ -882,67 +948,21 @@
    wrapper such as next.jdbc/with-transaction rolls back. A rolled back field
    resolves to null."
   [ectx root-type-kw root-shape-fields]
-  (let [{:keys [schema all-types ctx deadline-ns field-errors wrap-mutation]} ectx]
-    (mapv
-      (fn [sf]
-        (check-deadline! deadline-ns)
-        (let [rkey (:response-key sf)
-              fpath [(:response-name sf)]
-              non-null? (boolean (:non-null? sf))
-              internal? (boolean (:internal? sf))
-              fdef (lookup-schema-field-def all-types root-type-kw sf)
-              decision (eval-dynamic-auth schema ctx nil sf fdef)]
-          (case decision
-            :mask
-            {:name rkey :non-null? non-null? :internal? internal? :auth :mask :null? true}
-
-            :deny
-            (do
-              (record-deny! ectx fpath fdef)
-              {:name rkey :non-null? non-null? :internal? internal? :auth :deny :null? true})
-
-            :allow
-            (if-not (fn? wrap-mutation)
-              (:node (run-mutation-field ectx root-type-kw sf fdef nil))
-              (let [result (volatile! nil)
-                    run-field (fn [overrides]
-                                (let [r (run-mutation-field ectx root-type-kw sf fdef overrides)]
-                                  (vreset! result r)
-                                  (when (:failed? r)
-                                    (throw (ex-info "Mutation rolled back"
-                                                    {:grafir/mutation-rollback true})))
-                                  (:node r)))
-                    thunk (fn
-                            ([] (run-field nil))
-                            ([overrides] (run-field overrides)))
-                    field-info {:type root-type-kw
-                                :field (:field-name sf)
-                                :response-key rkey
-                                :path fpath
-                                :args (:args sf)}
-                    null-node {:name rkey :non-null? non-null? :internal? internal? :auth :allow :null? true}]
-                (try
-                  (let [node (wrap-mutation ctx field-info thunk)
-                        r @result]
-                    (cond
-                      (nil? r)
-                      (do
-                        (vswap! field-errors assoc fpath
-                                (mask-exception ectx (ex-info ":wrap-mutation did not call its thunk"
-                                                              {:grafir/error-kind :wrap-mutation})
-                                                fpath nil))
-                        null-node)
-
-                      (:failed? r) null-node
-                      :else node))
-                  (catch Exception t
-                    (if (:grafir/mutation-rollback (ex-data t))
-                      null-node
-                      (do
-                        (when-not (contains? @field-errors fpath)
-                          (vswap! field-errors assoc fpath (mask-exception ectx t fpath nil)))
-                        null-node)))))))))
-      root-shape-fields)))
+  (loop [remaining (seq root-shape-fields)
+         nodes []]
+    (if-let [sf (first remaining)]
+      (let [node (execute-mutation-root ectx root-type-kw sf)
+            nodes (conj nodes node)
+            more (next remaining)]
+        ;; A root failure must be known before starting another write.
+        ;; Wrapped fields have already passed the shaper or become null.
+        (if (and more (:non-null? node)
+                 (or (:null? node)
+                     (and (not (fn? (:wrap-mutation ectx)))
+                          (nil? (:data (kernel/shape-result {:children [node]}))))))
+          nodes
+          (recur more nodes)))
+      nodes)))
 
 
 (defn- run-read-operation
@@ -1026,7 +1046,13 @@
    keeps exactly one error preserving the resolver's masked/public message and
    extensions."
   [shaped field-errors]
-  (let [kernel-errors (vec (:errors shaped))
+  (let [;; A wrapper can replace a failed selection with a null root field.
+        ;; The new Non-Null violation there is propagation of the child error.
+        child-roots (when (seq field-errors)
+                      (into #{} (keep #(when (next %) (first %))) (keys field-errors)))
+        kernel-errors (remove (fn [{:keys [path]}]
+                                (and (= 1 (count path)) (contains? child-roots (first path))))
+                              (:errors shaped))
         replaced-paths (volatile! #{})
         merged-kernel (mapv (fn [kerr]
                               (if-let [ferr (get field-errors (:path kerr))]
@@ -1132,7 +1158,9 @@
            (check-deadline! deadline-ns)
            (let [compiled-plan
                  (if (plan-ir? query-or-plan)
-                   (guard-plan-ctx compiled-schema query-or-plan ctx deadline-ns)
+                   (let [p (guard-plan-ctx compiled-schema query-or-plan ctx deadline-ns)]
+                     (plan/check-cost! (:plan/cost-bound p) max-cost)
+                     p)
                    (let [trusted? (and (map? query-or-plan) (contains? query-or-plan :trusted/id))
                          doc (cond
                                trusted? (:ast query-or-plan)

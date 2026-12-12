@@ -355,6 +355,13 @@ const QueryType = new GraphQLObjectType({
 const MutationType = new GraphQLObjectType({
   name: 'Mutation',
   fields: {
+    brokenStep: {
+      type: new GraphQLNonNull(MutationResultType),
+      resolve: () => {
+        mutationCounter += 1;
+        return { step: mutationCounter, label: null, counter: mutationCounter };
+      },
+    },
     failStep: {
       type: MutationResultType,
       args: { label: { type: new GraphQLNonNull(GraphQLString) } },
@@ -680,6 +687,16 @@ const testCases = [
       'mutation { a: recordStep(label: "A") { step label } b: failStep(label: "B") { step label } c: recordStep(label: "C") { step label } }',
   },
   {
+    id: 'exec-serial-cancel-on-root-bubble',
+    kind: 'exec',
+    query: 'mutation { a: recordStep(label: "A") { step } b: brokenStep { title: label } c: recordStep(label: "C") { step } }',
+  },
+  {
+    id: 'exec-serial-unselected-error',
+    kind: 'exec',
+    query: 'mutation { b: brokenStep { step } c: recordStep(label: "C") { step } }',
+  },
+  {
     id: 'exec-field-order-ten-fields',
     kind: 'exec',
     query:
@@ -735,7 +752,7 @@ for (const tc of testCases) {
     variableValues: tc.variables,
     operationName: tc.operationName,
   });
-  const plain = {};
+  const plain = { mutationCount: mutationCounter };
   if ('data' in raw) plain.data = raw.data;
   if (raw.errors && raw.errors.length > 0) {
     plain.errors = raw.errors.map((e) => ({
@@ -830,6 +847,11 @@ for (const tc of testCases) {
       ok = false;
       reason = `Error paths mismatch: js=${JSON.stringify(jsPaths)} vs grafir=${JSON.stringify(grPaths)}`;
     }
+  }
+
+  if (ok && jsRes.mutationCount !== grRes.mutationCount) {
+    ok = false;
+    reason = 'Different number of root mutation resolver calls';
   }
 
   if (ok) {

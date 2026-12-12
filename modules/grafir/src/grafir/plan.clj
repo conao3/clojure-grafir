@@ -673,6 +673,20 @@
 ;; Public Planner API
 ;; ---------------------------------------------------------------------------
 
+(defn check-cost!
+  "Enforces the same execution budget for fresh and precompiled plans."
+  [bound max-cost]
+  (when (and (some? max-cost) (> bound max-cost))
+    (throw (ex-info (str "Query cost " bound " exceeds maximum allowed cost of " max-cost)
+                    {:grafir/error-kind :cost-limit
+                     :grafir/public? true
+                     :cost-bound bound
+                     :max-cost max-cost
+                     :extensions {:code "COST_LIMIT_EXCEEDED"
+                                  :costBound bound
+                                  :maxCost max-cost}}))))
+
+
 (defn explain
   "Pure, deterministic, zero-I/O query planner.
    Accepts a query string, a parsed document AST, or a trusted-store entry map.
@@ -746,15 +760,7 @@
                     :max-factor 1
                     :children (:cost-children planned)}
          bound (kernel/cost-bound cost-tree)]
-     (when (and (some? max-cost) (> (long bound) (long max-cost)))
-       (throw (ex-info (str "Query cost " bound " exceeds maximum allowed cost of " max-cost)
-                       {:grafir/error-kind :cost-limit
-                        :grafir/public? true
-                        :cost-bound bound
-                        :max-cost max-cost
-                        :extensions {:code "COST_LIMIT_EXCEEDED"
-                                     :costBound bound
-                                     :maxCost max-cost}})))
+     (check-cost! bound max-cost)
      (let [denied? @(:root-denied? pstate)
            final-steps (if denied?
                          []

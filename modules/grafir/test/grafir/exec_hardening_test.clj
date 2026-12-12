@@ -269,10 +269,13 @@
       (reset! log [])
       (let [res (exec/execute s "mutation { save { ok owner } }" {:wrap-mutation wrap})]
         (is (= [:rollback] @log))
-        (is (= {:save nil} (:data res)))))
+        (is (= {:save nil} (:data res)))
+        (is (= [["save" "owner"]] (mapv :path (:errors res))))
+        (is (= "UNAUTHENTICATED" (get-in res [:errors 0 :extensions :code])))))
     (testing "a Non-Null null in the selection set rolls back"
       (reset! log [])
-      (exec/execute s "mutation { save { ok must } }" {:wrap-mutation wrap})
+      (let [res (exec/execute s "mutation { save { ok must } }" {:wrap-mutation wrap})]
+        (is (= [["save" "must"]] (mapv :path (:errors res)))))
       (is (= [:rollback] @log)))
     (testing "a clean selection set commits"
       (reset! log [])
@@ -514,3 +517,50 @@
       (is (nil? (:data res)))
       (is (= "Internal server error" (get-in res [:errors 0 :message])))
       (is (= 1 (count @errors))))))
+
+
+(deftest precompiled-plan-budget-test
+  (let [calls (atom 0)
+        s (schema/compile-schema
+            {:types {:Query {:fields {:n {:type :Int
+                                          :resolve (fn [_ _ _] (swap! calls inc))}}}}})
+        p (plan/explain s "{ n }")]
+    (doseq [ctx [{} {:user-id "other"}]]
+      (let [res (exec/execute s p {:ctx ctx :max-cost 1})]
+        (is (= "COST_LIMIT_EXCEEDED" (get-in res [:errors 0 :extensions :code])))
+        (is (not (contains? res :data)))))
+    (is (zero? @calls))
+    (is (= {:data {:n 1}} (exec/execute s p {:max-cost (:plan/cost-bound p)})))))
+
+
+(deftest serial-mutation-propagation-test
+  (let [calls (atom [])
+        save (fn [_ _ _] (swap! calls conj :save) {:ok true :must nil})
+        s (schema/compile-schema
+            {:types {:Query {:fields {:ok {:type :Boolean :resolve (constantly true)}}}
+                     :Result {:fields {:ok {:type :Boolean}
+                                       :must {:type [:non-null :String]}
+                                       :extra {:type :String :resolve (fn [_ _ _] (throw (Exception.)))}}}
+                     :Mutation {:fields {:save {:type [:non-null :Result] :auth :allow :resolve save}
+                                         :optional {:type :Result :auth :allow :resolve save}}}}})
+        wrapped {:wrap-mutation (fn [_ _ thunk] (thunk))}]
+    (doseq [opts [{} wrapped]]
+      (reset! calls [])
+      (let [res (exec/execute s "mutation { a: save { ok } b: save { x: must } c: save { ok } }" opts)]
+        (is (= [:save :save] @calls))
+        (is (= [["b" "x"]] (mapv :path (:errors res))))
+        (is (nil? (:data res))))
+      (reset! calls [])
+      (let [res (exec/execute s "mutation { a: optional { must } b: save { ok } }" opts)]
+        (is (= [:save :save] @calls))
+        (is (= {:a nil :b {:ok true}} (:data res)))))
+    (testing "a nullable child error cancels the next write only if the wrapper rolls back the Non-Null root"
+      (let [q "mutation { a: save { extra } b: save { ok } }"]
+        (reset! calls [])
+        (is (= {:a {:extra nil} :b {:ok true}} (:data (exec/execute s q))))
+        (is (= [:save :save] @calls))
+        (reset! calls [])
+        (let [res (exec/execute s q wrapped)]
+          (is (= [["a" "extra"]] (mapv :path (:errors res))))
+          (is (nil? (:data res)))
+          (is (= [:save] @calls)))))))

@@ -259,6 +259,11 @@
                      :resolve (fn [_ {:keys [label]} _]
                                 (let [n (swap! mutation-counter inc)]
                                   {:step n :label label :counter n}))}
+        :brokenStep {:type [:non-null :MutationResult]
+                     :auth :allow
+                     :resolve (fn [_ _ _]
+                                (let [n (swap! mutation-counter inc)]
+                                  {:step n :label nil :counter n}))}
         :failStep {:type :MutationResult
                    :auth :allow
                    :args {:label {:type [:non-null :String]}}
@@ -287,7 +292,7 @@
                                  (some? op-name) (assoc :operation-name op-name))
                           res (grafir/execute schema query opts)]
                       {:id id
-                       :result res}))
+                       :result (assoc res :mutationCount @mutation-counter)}))
                   cases)]
     (println (json/write-str {:results results}))
     (flush)))

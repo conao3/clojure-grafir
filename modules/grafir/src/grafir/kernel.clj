@@ -83,44 +83,44 @@
   keys, and the value table that the raw nodes refer to by `val-tag` (0 is
   `null`)."
   [root]
-  (letfn [(add
-            [acc node segment k kind]
-            (let [idx (count (:raw acc))
-                  null? (node-null? node)
-                  leaf? (= kind :leaf)
-                  values (:values acc)
-                  tag (if (and leaf? (not null?)) (inc (count values)) 0)
-                  acc (-> acc
-                          (update :specs conj {:name segment
-                                               :is-non-null (boolean (:non-null? node))
-                                               :is-internal (boolean (:internal? node))})
-                          (update :raw conj nil)
-                          (update :auth conj (auth-decision (:auth node :allow) :deny-error))
-                          (update :kinds conj kind)
-                          (update :keys conj k)
-                          (update :values #(if (pos? tag) (conj % (:value node)) %)))
-                  children (cond
-                             (= kind :object) (map (fn [child]
-                                                     [child (name (:name child)) (:name child) (child-kind child)])
-                                                   (:children node))
-                             (= kind :list) (map-indexed (fn [i item] [item (str i) i (child-kind item)])
-                                                         (:items node))
-                             :else nil)
-                  [acc kids] (reduce (fn [[acc kids] [child seg k kind]]
-                                       [(add acc child seg k kind) (conj kids (count (:raw acc)))])
-                                     [acc []]
-                                     (when-not null? children))]
-              (assoc-in acc [:raw idx] {:spec-idx idx
-                                        :val-tag tag
-                                        :is-null null?
-                                        :children kids})))
-          (child-kind
-            [node]
-            (cond
-              (contains? node :items) :list
-              (contains? node :children) :object
-              :else :leaf))]
-    (add {:specs [] :raw [] :auth [] :kinds [] :keys [] :values []} root "" nil (child-kind root))))
+  ;; Append each column in place while walking this one response. Freeze
+  ;; all columns before passing them to the generated kernel.
+  (let [specs (java.util.ArrayList.)
+        raw (java.util.ArrayList.)
+        auth (java.util.ArrayList.)
+        kinds (java.util.ArrayList.)
+        keys (java.util.ArrayList.)
+        values (java.util.ArrayList.)]
+    (letfn [(add
+              [node segment k]
+              (let [idx (.size raw)
+                    null? (node-null? node)
+                    kind (cond
+                           (contains? node :items) :list
+                           (contains? node :children) :object
+                           :else :leaf)
+                    tag (if (and (= kind :leaf) (not null?))
+                          (do (.add values (:value node)) (.size values))
+                          0)]
+                (.add specs {:name segment
+                             :is-non-null (boolean (:non-null? node))
+                             :is-internal (boolean (:internal? node))})
+                (.add raw nil)
+                (.add auth (auth-decision (:auth node :allow) :deny-error))
+                (.add kinds kind)
+                (.add keys k)
+                (let [kids (if null?
+                             []
+                             (case kind
+                               :object (mapv (fn [child] (add child (name (:name child)) (:name child)))
+                                             (:children node))
+                               :list (mapv (fn [i item] (add item (str i) i)) (range) (:items node))
+                               :leaf []))]
+                  (.set raw idx {:spec-idx idx :val-tag tag :is-null null? :children kids})
+                  idx)))]
+      (add root "" nil)
+      {:specs (vec specs) :raw (vec raw) :auth (vec auth)
+       :kinds (vec kinds) :keys (vec keys) :values (vec values)})))
 
 
 (defn- lift-path
