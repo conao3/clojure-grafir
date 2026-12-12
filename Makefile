@@ -9,11 +9,20 @@ check-fast:
 	$(MAKE) check-lint
 	$(MAKE) check-clj
 
-check: check-fast test-oracle test-pg check-examples
+check: check-fast test-oracle test-pg check-examples test-otel
 
-.PHONY: check-examples bench
+.PHONY: check-examples bench compare test-otel playground
+compare:
+	clojure -J-Xms512m -J-Xmx512m -M:compare bench/compare.clj 500 1000
+
+test-otel:
+	clojure -M:otel scripts/check-otel.clj
+
+playground:
+	clojure -M playground/server.clj
+
 check-examples:
-	clojure -M scripts/check-examples.clj README.md docs/plan-review.md
+	clojure -M scripts/check-examples.clj README.md docs/plan-review.md docs/analyze.md docs/generics.md
 
 bench:
 	clojure -J-Xms512m -J-Xmx512m -M bench/execute.clj 500 1000

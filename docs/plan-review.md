@@ -6,8 +6,8 @@ cases. Use `grafir.core/plan-diff` to see the change and `plan-report` to
 test the behavior you want to keep.
 
 Run these blocks in order in a REPL started with `clojure -M` at the root
-of a `master` checkout. Both review functions take plans from `explain`
-and are unavailable in 0.2.0.
+of a checkout or with Grafir 0.3.0 or later. Both review functions take
+plans from `explain`. Use [analyze](analyze.md) for real execution counts.
 
 ## Hold the request constant
 

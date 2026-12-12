@@ -21,6 +21,10 @@ Grafir is a GraphQL engine for JVM Clojure. It compiles a query or mutation
 into an **EDN execution plan** before calling a resolver. You can answer both
 questions in the REPL and keep the answers in a test.
 
+[Open the Playground](https://deva.conao3.com/grafir/playground) to compare
+eight recorded runs in your browser. To edit the query and run it on Grafir,
+start the [local Playground](docs/playground.md) with `make playground`.
+
 ## Try it offline
 
 From a checkout of `master`, run the [leaderboard demo](examples/plan_report.clj)
@@ -51,7 +55,7 @@ items of `users: [User!]` are Non-Null, so the error propagates to `users`.
 
 ## Installation
 
-For the **0.2.0 release**, add [Grafir](https://clojars.org/io.github.conao3/grafir)
+Add [Grafir](https://clojars.org/io.github.conao3/grafir)
 to `deps.edn`. The core package has no JDBC dependency.
 
 ```edn
@@ -63,9 +67,9 @@ For PostgreSQL reads, also add
 at the same version. It plans parameterized SQL for batched reads, including
 per-parent limits, row filters and column masks.
 
-The query below uses the released API. **`plan-report` and `plan-diff` require
-`master`**. To try those APIs, start `clojure -M` at the repository root.
-The workspace uses both modules directly from source.
+The plan review, analysis and generic type examples require Grafir 0.3.0 or
+later. To use the local modules from source, start `clojure -M` at the
+repository root.
 
 ## Run a query
 
@@ -109,7 +113,21 @@ The plan is a Clojure map. You can inspect `:plan/auth` or check
 {:data {:users [{:id "ada" :score 42} {:id "lin" :score 37}]}}
 ```
 
+To measure one execution, replace `execute` with `analyze`. It runs the
+operation, including any writes, and returns the response together with the
+effective plan report and measured steps.
+
+```clojure
+(def run (grafir/analyze schema plan))
+(assert (= [1 1] (mapv :calls (:steps run))))
+(assert (= [2] (:batch-sizes (second (:steps run)))))
+```
+
 ## Where to go next
+
+- [Execution analysis and OpenTelemetry](docs/analyze.md) connects a planned field to live calls, batch sizes, PostgreSQL statement counts and trace events.
+- [Generics and typed errors](docs/generics.md) shows how to return a declared business error as GraphQL data and request rollback.
+- [Batching equivalence](docs/optimization.md) explains the Lean proof and the contract a loader must satisfy.
 
 - [Mastering Grafir](https://deva.conao3.com/grafir/) is the guide to building applications with Grafir.
 - [Plan review](docs/plan-review.md) shows how to compare two plans and catch a lost batch loader in CI.

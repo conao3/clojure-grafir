@@ -103,6 +103,8 @@ The theorems speak about the flat arrays the kernel receives. These obligations 
 
 ## Schema Definition and Data-Source Adapter Contract
 
+[Generic output types](generics.md) expand into ordinary concrete GraphQL objects and unions during native schema compilation. The runtime uses the generated union metadata to normalize typed business errors and successful maps before response shaping.
+
 ### Native EDN Schema (`grafir.schema.core`)
 
 A schema map defines `:types`, `:scalars`, `:directives`, `:adapters`, `:auth-mode`, `:query-type` / `:mutation-type` (default `:Query` / `:Mutation`), `:introspection?`, `:introspection-disabled-message`, and `:default-list-max` (default `100`). `:auth-mode` is `:fail-closed` (default: every field of the configured mutation type and of `:protected? true` types needs an explicit `:auth`), `:strict` (additionally every root Query field), or `:permissive`:
@@ -228,13 +230,15 @@ Reports omit internal selections, argument maps, SQL, authorization expressions 
 
 `grafir.core/plan-diff` compares v1 plans by response path and inherited fragment conditions. It ignores step numbering and query field order. It preserves root mutation order and reports changes to authorization summaries, node bounds, depth, batching and nullable boundaries. A matched selection that changes from a batch to an unbatched scheduled step carries `:batching-regression? true`. The [plan review guide](plan-review.md) shows how to check a specific operation in CI.
 
+[Execution analysis](analyze.md) joins the effective plan to events from one execution. See [batching equivalence](optimization.md) for the Lean model and its assumptions about the loader.
+
 ## Validation (`grafir.gql.validate`)
 
 With `:introspection? false`, selecting `__schema` or `__type` on the query root is a validation error (`GRAPHQL_VALIDATION_FAILED`, `{:errors [...]}` without `:data`, zero steps planned or run) whose extensions are `{validationErrorCode: "INTROSPECTION_DISABLED", code: "GRAPHQL_VALIDATION_FAILED"}` and whose message is the schema's `:introspection-disabled-message` when set. `__typename` stays available. `:introspection-auth` depends on `ctx` and is enforced at plan time.
 
 ## Execution Model (`grafir.exec`)
 
-1. Root Mutation fields execute serially in document order; each mutation field's returned selection set then runs via the level-by-level executor (receiving any `:grafir/ctx-updates` returned by the resolver). An optional `:wrap-mutation (fn [ctx field-info thunk])` wraps each root mutation field and its selection set; `(thunk overrides)` merges `overrides` (for example `{:pg/tx tx}`) into the context and throws when the field records an error, so a transaction wrapper rolls back and the field resolves to `null`. The error keeps its original child path. When an error propagates to root data, execution stops before the next root write. Earlier commits remain in effect. A failure contained by a nullable boundary allows later fields to run.
+1. Root Mutation fields execute serially in document order; each mutation field's returned selection set then runs via the level-by-level executor (receiving any `:grafir/ctx-updates` returned by the resolver). An optional `:wrap-mutation (fn [ctx field-info thunk])` wraps each root mutation field and its selection set; `(thunk overrides)` merges `overrides` (for example `{:pg/tx tx}`) into the context and throws when the field records an error, so a transaction wrapper rolls back and the field resolves to `null`. The error keeps its original child path. When an error propagates to root data, execution stops before the next root write. Earlier commits remain in effect. A failure contained by a nullable boundary allows later fields to run. A typed business result with `:rollback? true` raises the rollback signal through the transaction wrapper but retains the shaped result if its selection succeeds.
 2. Read selections execute breadth-first by level. Sibling parents sharing `(type, field, normalized-args)` are batched into a single deduplicated call. A `:batch-resolve` result must be a map keyed by parent, `nil`, or a sequence with exactly one entry per unique parent; any other shape fails the field.
 3. List results from resolvers, batch loaders, and adapters larger than the field's effective list max fail with `LIST_LIMIT_EXCEEDED`, keeping the static cost bound sound.
 4. Request deadlines (`:timeout-ms`, with the remaining budget passed to each adapter step), cancellation (`Thread/interrupted` / deadline checks), and `:on-event` telemetry hooks wrap parse, plan, step execution (with `:error? true` on failure), and shaping.
