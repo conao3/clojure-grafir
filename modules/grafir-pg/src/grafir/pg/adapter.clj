@@ -452,19 +452,22 @@
                   :col-types (:col-types step-ctx)
                   :column-map (:column-map step-ctx)
                   :connection? connection?
+                  :share-cursor-column? child?
                   :fk (:fk step-ctx)
                   :join (:join step-ctx)
                   :parent-key-type (:parent-key-type step-ctx)
                   :parent-keys (:parent-keys step-ctx)}
-        {:keys [sql-vec sort-info page-size col-types]}
+        {:keys [sql-vec sort-info page-size col-types shared-cursor-column?]}
         (if child?
           (pg-sql/compile-child-batch-select* sql-spec)
           (pg-sql/compile-root-select* sql-spec))
         pk (or (:pk step-ctx) :id)
         field-types (cond-> (extract-field-types (:columns step-ctx) (:col-types step-ctx))
                       connection?
-                      (assoc pg-sql/cursor-value-key (:pg-type sort-info)
-                             pg-sql/cursor-pk-key (or (:pk-type step-ctx) (get col-types pk))))
+                      (assoc pg-sql/cursor-value-key (:pg-type sort-info))
+
+                      (and connection? (not shared-cursor-column?))
+                      (assoc pg-sql/cursor-pk-key (or (:pk-type step-ctx) (get col-types pk))))
         cardinality (or (:cardinality step-ctx) :many)]
     (cond-> {:step/id (or (:step/id step-ctx) 0)
              :step/level (or (:step/level step-ctx) 0)
@@ -475,8 +478,10 @@
              :pg/table (:table step-ctx)
              :pg/field-types field-types
              :pg/cardinality cardinality}
-      connection? (assoc :pg/connection {:page-size page-size
-                                         :has-previous? (true? (:has-previous? step-ctx))})
+      connection? (assoc :pg/connection
+                         (cond-> {:page-size page-size
+                                  :has-previous? (true? (:has-previous? step-ctx))}
+                           shared-cursor-column? (assoc :shared-cursor-column? true)))
       child? (assoc :pg/parent-key-field (or (:parent-key-field step-ctx) :id)
                     :pg/parent-key-type (:parent-key-type step-ctx)
                     :step/batch? true

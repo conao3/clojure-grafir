@@ -4,6 +4,7 @@
     [clojure.test :refer [deftest is testing]]
     [grafir.adapter :as adapter]
     [grafir.pg.core :as pg]
+    [grafir.pg.exec :as pg-exec]
     [grafir.pg.sql :as sql]
     [grafir.pg.types :as types]
     [grafir.schema.core :as schema])
@@ -102,6 +103,66 @@
              :limit 100
              :field-max 100})]
       (is (= [:$parent-keys 1] params)))))
+
+
+(deftest child-connection-shares-matching-cursor-projection-test
+  (let [pg-adapter (pg/adapter)
+        spec {:kind :child
+              :connection? true
+              :table :posts
+              :pk :id
+              :pk-type :uuid
+              :fk :author_id
+              :parent-key-type :uuid
+              :columns [:title]
+              :limit 2}
+        plan #(adapter/plan-step pg-adapter (merge spec %))
+        step (plan {})
+        [q & params] (:pg/sql step)]
+    (is (str/includes? q "\"_t\".\"id\" AS \"_grafir_cursor_v\""))
+    (is (= 1 (count (re-seq #"AS \"_grafir_cursor_" q))))
+    (is (= [:$parent-keys 3] params))
+    (is (= {:_grafir_cursor_v :uuid} (:pg/field-types step)))
+    (is (true? (get-in step [:pg/connection :shared-cursor-column?])))
+    (doseq [[column pg-type] [[:created_at :timestamptz] [:id :text]]]
+      (let [step (plan {:sorts-spec {:custom {:column column :pg-type pg-type}}
+                        :sort :custom})
+            q (first (:pg/sql step))]
+        (is (= 2 (count (re-seq #"AS \"_grafir_cursor_" q))))
+        (is (= {:_grafir_cursor_v pg-type :_grafir_cursor_pk :uuid}
+               (:pg/field-types step)))
+        (is (nil? (get-in step [:pg/connection :shared-cursor-column?])))))))
+
+
+(deftest child-connection-shapes-each-typed-key-once-test
+  (let [pg-adapter (pg/adapter)
+        pk (UUID/fromString "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+        alias (str/upper-case (str pk))
+        step (adapter/plan-step pg-adapter
+                                {:kind :child
+                                 :connection? true
+                                 :table :posts
+                                 :fk :author_id
+                                 :parent-key-type :uuid
+                                 :pk-type :uuid
+                                 :columns [:title]
+                                 :limit 1})
+        statements (atom [])
+        cursors (atom [])
+        encode sql/encode-cursor
+        parents (mapv #(hash-map :id %) [alias pk "invalid" nil alias])]
+    (with-redefs [pg-exec/execute-sql (fn [_ [_ key-param & _] _]
+                                        (swap! statements conj (:values key-param))
+                                        [{:_grafir_parent_key pk :_grafir_cursor_v pk :title "First"}])
+                  sql/encode-cursor (fn [cursor]
+                                      (swap! cursors conj cursor)
+                                      (encode cursor))]
+      (let [grouped (adapter/execute-step pg-adapter {} step parents)]
+        (is (= [[pk]] @statements))
+        (is (= [{:v pk :pk pk}] @cursors))
+        (is (= (get grouped alias) (get grouped pk)))
+        (is (= [] (get-in grouped ["invalid" :edges])))
+        (is (not (contains? grouped nil)))))))
 
 
 (deftest auth-predicate-and-silent-masking-test

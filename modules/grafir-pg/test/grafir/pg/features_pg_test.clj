@@ -153,7 +153,14 @@
                          :articles {:type [:non-null [:list [:non-null :Article]]]
                                     :max 10
                                     :pg/fk :author_id
-                                    :pg/parent-key :id}}}
+                                    :pg/parent-key :id}
+                         :articleConnection {:type [:non-null :ArticleConnection]
+                                             :pg/fk :author_id
+                                             :pg/parent-key :id
+                                             :pg/connection? true
+                                             :args {:first {:type :Int}
+                                                    :sort {:type :ArticleSort}}
+                                             :pg/sorts {:rating {:column :rating}}}}}
        :Article {:kind :object
                  :adapter :pg
                  :pg/table :f_articles
@@ -401,6 +408,33 @@
           (is (= [false true true true] (mapv (comp :hasPreviousPage :pageInfo) pages)))
           (is (every? #(= (:endCursor (:pageInfo %)) (:cursor (peek (:edges %)))) pages))
           (is (every? #(some? (get-in % [:node :author :name])) (mapcat :edges pages))))))))
+
+
+(deftest ^:integration nested-connections-shape-both-cursor-projections-test
+  (let [s (make-schema *ds*)
+        result (grafir/execute s "{ authors { name
+                                   byId: articleConnection(first: 2) {
+                                     edges { cursor node { title } }
+                                     pageInfo { hasNextPage }
+                                   }
+                                   byRating: articleConnection(first: 3, sort: {by: RATING}) {
+                                     edges { cursor node { title } }
+                                     pageInfo { hasNextPage }
+                                   }
+                                 } }" {:ctx member-ctx})
+        authors (get-in result [:data :authors])]
+    (is (nil? (:errors result)) (pr-str result))
+    (is (= ["Alice" "Bob"] (mapv :name authors)))
+    (is (= [["A1" "A2"] ["A4" "A5"]]
+           (mapv #(mapv (comp :title :node) (get-in % [:byId :edges])) authors)))
+    (is (= [true true] (mapv #(get-in % [:byId :pageInfo :hasNextPage]) authors)))
+    (is (= {:v (str (article-id 1)) :pk (str (article-id 1))}
+           (some-> (get-in authors [0 :byId :edges 0 :cursor]) pg/decode-cursor)))
+    (is (= [["A3" "A1" "A2"] ["A6" "A5" "A4"]]
+           (mapv #(mapv (comp :title :node) (get-in % [:byRating :edges])) authors)))
+    (is (= [true false] (mapv #(get-in % [:byRating :pageInfo :hasNextPage]) authors)))
+    (is (= {:v nil :pk (str (article-id 2))}
+           (some-> (get-in authors [0 :byRating :edges 2 :cursor]) pg/decode-cursor)))))
 
 
 (deftest ^:integration consistent-read-snapshot-live-test

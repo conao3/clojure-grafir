@@ -192,13 +192,14 @@
   "Builds a Relay-style connection value from rows fetched with LIMIT n + 1:
    the first n rows become edges (each with an opaque cursor over the active
    sort value and primary key) and pageInfo reports whether more rows exist."
-  [rows {:keys [page-size has-previous?]}]
+  [rows {:keys [page-size has-previous? shared-cursor-column?]}]
   (let [n (long page-size)
+        pk-key (if shared-cursor-column? pg-sql/cursor-value-key pg-sql/cursor-pk-key)
         page (take n rows)
         edges (mapv (fn [row]
                       {:node (strip-cursor-keys row)
                        :cursor (pg-sql/encode-cursor {:v (get row pg-sql/cursor-value-key)
-                                                      :pk (get row pg-sql/cursor-pk-key)})})
+                                                      :pk (get row pk-key)})})
                     page)]
     {:edges edges
      :pageInfo {:hasNextPage (> (count rows) n)
@@ -255,20 +256,26 @@
                       {}
                       (let [sql-vec (bind-parent-keys (:pg/sql step) key-type sql-keys)
                             raw-rows (execute-sql connectable sql-vec sql-opts)
-                            decode-map (assoc field-types :_grafir_parent_key key-type)
-                            decoded-rows (mapv #(types/decode-row % decode-map) raw-rows)]
-                        (reduce (fn [acc row]
-                                  (let [pk (:_grafir_parent_key row)
-                                        clean-row (dissoc row :_grafir_parent_key)]
-                                    (update acc pk (fnil conj []) clean-row)))
+                            decode-map (assoc field-types :_grafir_parent_key key-type)]
+                        (reduce (fn [acc raw-row]
+                                  (let [row (types/decode-row raw-row decode-map)
+                                        pk (:_grafir_parent_key row)]
+                                    (update acc pk (fnil conj []) (dissoc row :_grafir_parent_key))))
                                 {}
-                                decoded-rows)))
+                                raw-rows)))
             rows-for (fn [pk] (get grouped (get canonical pk) []))]
         (if (empty? parent-keys)
           {}
           (cond
             (some? connection)
-            (into {} (map (fn [pk] [pk (build-connection (rows-for pk) connection)])) parent-keys)
+            (let [connections (into {}
+                                    (keep (fn [pk]
+                                            (when-let [rows (get grouped pk)]
+                                              [pk (build-connection rows connection)])))
+                                    sql-keys)
+                  empty-connection (build-connection [] connection)]
+              (into {} (map (fn [pk] [pk (get connections (get canonical pk) empty-connection)]))
+                    parent-keys))
 
             (= :one cardinality)
             (into {} (map (fn [pk] [pk (first (rows-for pk))])) parent-keys)

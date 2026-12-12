@@ -208,6 +208,57 @@
         (is (= ["Alice Post 1"] (mapv :title (get page-2 u-alice))))))))
 
 
+(deftest ^:integration batched-connection-reuses-cursor-projection-test
+  (let [pg-adapter (pg/adapter {:pg/datasource *ds*})
+        spec {:kind :child
+              :connection? true
+              :table :posts
+              :pk :id
+              :pk-type :uuid
+              :fk :author_id
+              :parent-key-type :uuid
+              :columns [{:field :title :pg-type :text
+                         :auth [:= :author_id :ctx/viewer]
+                         :on-deny :mask}]
+              :col-types {:status [:pg-enum :post_status]}
+              :row-authz [:= :status "published"]
+              :ctx {:ctx/viewer u-alice}
+              :limit 1}
+        step (adapter/plan-step pg-adapter spec)
+        two-column-step (-> step
+                            (assoc :pg/sql (pg/compile-child-batch-select spec))
+                            (assoc-in [:pg/field-types :_grafir_cursor_pk] :uuid)
+                            (update :pg/connection dissoc :shared-cursor-column?))
+        parents (mapv #(hash-map :id %) [u-bob u-alice (str u-alice) nil u-carol u-bob "invalid"])
+        grouped (adapter/execute-step pg-adapter {} step parents)
+        alice (get grouped u-alice)
+        bob (get grouped u-bob)
+        cursor-a (pg/encode-cursor {:v p-a1 :pk p-a1})
+        cursor-b (pg/encode-cursor {:v p-b1 :pk p-b1})]
+    (is (= (adapter/execute-step pg-adapter {} two-column-step parents) grouped))
+    (is (= {:edges [{:node {:title "Alice Post 1"} :cursor cursor-a}]
+            :pageInfo {:hasNextPage true :hasPreviousPage false
+                       :startCursor cursor-a :endCursor cursor-a}}
+           alice
+           (get grouped (str u-alice))))
+    (is (= {:edges [{:node {:title nil} :cursor cursor-b}]
+            :pageInfo {:hasNextPage true :hasPreviousPage false
+                       :startCursor cursor-b :endCursor cursor-b}}
+           bob))
+    (is (= {:edges []
+            :pageInfo {:hasNextPage false :hasPreviousPage false
+                       :startCursor nil :endCursor nil}}
+           (get grouped u-carol)
+           (get grouped "invalid")))
+    (is (not (contains? grouped nil)))
+    (let [next-step (adapter/plan-step pg-adapter (assoc spec :cursor cursor-a :has-previous? true))
+          next-page (get (adapter/execute-step pg-adapter {} next-step parents) u-alice)]
+      (is (= [{:node {:title "Alice Post 2"} :cursor (pg/encode-cursor {:v p-a2 :pk p-a2})}]
+             (:edges next-page)))
+      (is (false? (get-in next-page [:pageInfo :hasNextPage])))
+      (is (true? (get-in next-page [:pageInfo :hasPreviousPage]))))))
+
+
 (deftest ^:integration many-to-many-join-table-test
   (let [pg-adapter (pg/adapter {:pg/datasource *ds*})
         step (adapter/plan-step

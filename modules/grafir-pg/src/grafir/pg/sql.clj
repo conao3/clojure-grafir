@@ -995,7 +995,7 @@
    clauses (beyond any relation link), ORDER BY, and LIMIT/OFFSET params."
   [{:keys [pk pk-type columns row-authz ctx policies args arg-specs child?
            filters-spec filter sorts-spec sort cursor pagination max-offset
-           limit field-max offset cardinality col-types column-map connection?] :as spec}
+           limit field-max offset cardinality col-types column-map connection? share-cursor-column?] :as spec}
    table-alias]
   (let [all-col-types (build-col-types columns pk pk-type col-types)
         column-map (build-column-map columns column-map)
@@ -1007,13 +1007,17 @@
         {select-sqls :sqls select-params :params}
         (compile-select-columns columns table-alias ctx auth-opts)
         sort-info (resolve-sort sorts-spec sort pk all-col-types)
-        select-sqls (if connection?
-                      (conj select-sqls
-                            (str (types/quote-qualified table-alias (:column sort-info))
-                                 " AS " (types/quote-ident cursor-value-key))
-                            (str (types/quote-qualified table-alias pk)
-                                 " AS " (types/quote-ident cursor-pk-key)))
-                      select-sqls)
+        shared-cursor-column? (and connection? share-cursor-column?
+                                   (= pk (:column sort-info))
+                                   (= (get all-col-types pk) (:pg-type sort-info)))
+        select-sqls (cond-> select-sqls
+                      connection?
+                      (conj (str (types/quote-qualified table-alias (:column sort-info))
+                                 " AS " (types/quote-ident cursor-value-key)))
+
+                      (and connection? (not shared-cursor-column?))
+                      (conj (str (types/quote-qualified table-alias pk)
+                                 " AS " (types/quote-ident cursor-pk-key))))
         order-sql (compile-order-by sort-info pk table-alias)
         _ (check-pagination-mode! pagination cursor offset)
         eff-limit (compute-effective-limit limit field-max (if connection? :many cardinality))
@@ -1038,6 +1042,7 @@
      :where-params (into [] (mapcat :params) where-clauses)
      :order-sql order-sql
      :sort-info sort-info
+     :shared-cursor-column? shared-cursor-column?
      :fetch-limit (if connection? (inc (long eff-limit)) eff-limit)
      :page-size eff-limit
      :col-types all-col-types}))
@@ -1074,8 +1079,9 @@
 
 
 (defn compile-child-batch-select*
-  "Like compile-child-batch-select, but returns {:sql-vec ... :sort-info ...
-   :page-size n :col-types ...}."
+  "Like compile-child-batch-select, but returns query metadata alongside
+   :sql-vec. A planner may set :share-cursor-column? and use the reported
+   :shared-cursor-column? to read both cursor components from one alias."
   [{:keys [table fk join parent-key-type parent-keys offset] :as spec}]
   (when-not (or fk join)
     (throw (ex-info "Child batch query requires either :fk or :join"
@@ -1123,7 +1129,7 @@
                  true (into where-params)
                  true (conj fetch-limit)
                  (some? offset) (conj offset))]
-    (assoc (select-keys q [:sort-info :page-size :col-types])
+    (assoc (select-keys q [:sort-info :page-size :col-types :shared-cursor-column?])
            :sql-vec (into [sql] params))))
 
 
