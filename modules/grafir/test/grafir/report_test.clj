@@ -125,3 +125,94 @@
       (is (= 3 (:max-parents row)))
       (is (= [{:score 1} {:score 2} {:score 3}] (get-in (grafir/execute s p) [:data :items])))
       (is (= (if (= loader :resolve) (:max-parents row) 1) @calls)))))
+
+
+(deftest plan-diff-projection-test
+  (let [before (grafir/explain compiled "{ people: users(limit: 2, filter: \"secret-before\") { name } }")
+        after (grafir/explain compiled "{ people: users(limit: 3, filter: \"secret-after\") { email posts { name } } }")
+        diff (grafir/plan-diff before (assoc-in after [:plan/steps 0 :step/sql] "secret-sql"))]
+    (is (= {:changed? false} (grafir/plan-diff before before)))
+    (is (true? (:changed? diff)))
+    (is (= diff (edn/read-string (pr-str diff))))
+    (is (not (str/includes? (pr-str diff) "secret-")))
+    (is (= {:before (:plan/cost-bound before)
+            :after (:plan/cost-bound after)
+            :delta (- (:plan/cost-bound after) (:plan/cost-bound before))}
+           (:cost-bound diff)))
+    (is (= {:before 2 :after 3 :delta 1} (:depth diff)))
+    (is (= {:checks {:added [{:path ["people" "email"] :type :User :field :email
+                              :on-deny :mask :static :dynamic}]}}
+           (:authorization diff)))
+    (is (= #{["people" :* "email"] ["people" :* "posts"] ["people" :* "posts" :* "name"]}
+           (into #{} (map :path) (get-in diff [:fields :added]))))
+    (is (= [["people" :* "name"]] (mapv :path (get-in diff [:fields :removed]))))
+    (is (= [{:path ["people"] :changes {:list-max {:before 2 :after 3}}}]
+           (get-in diff [:fields :changed]))))
+  (let [before (grafir/explain compiled "{ users { label: id } }")
+        after (grafir/explain compiled "{ users { label: name } }")
+        change (first (get-in (grafir/plan-diff before after) [:fields :changed]))]
+    (is (= ["users" :* "label"] (:path change)))
+    (is (= {:before [:User :id] :after [:User :name]} (get-in change [:changes :field]))))
+  (is (thrown? clojure.lang.ExceptionInfo
+        (grafir/plan-diff (grafir/explain compiled "{ users { id } }") {:plan/version 2}))))
+
+
+(deftest plan-diff-ignores-step-renumbering-test
+  (let [before (grafir/explain compiled "{ users(filter: \"a\") { email posts { name } name } grid { name } }")
+        after (grafir/explain compiled "{ grid { name } users(filter: \"b\") { name posts { name } email } }")]
+    (is (not= (:plan/steps before) (:plan/steps after)))
+    (is (= {:changed? false} (grafir/plan-diff before after)))))
+
+
+(deftest plan-diff-keeps-inherited-type-branches-test
+  (let [s (grafir/compile-sdl
+            "type Info { label: String, extra: String }
+             type Cat { info: Info }
+             type Dog { info: Info }
+             union Pet = Cat | Dog
+             type Query { pets: [Pet] }"
+            {:resolvers {:Query {:pets unexpected-call}}})
+        before (grafir/explain s "{ pets { ... on Dog { detail: info { label } }
+                                          ... on Cat { detail: info { label } } } }")
+        after (grafir/explain s "{ pets { ... on Cat { detail: info { extra } }
+                                         ... on Dog { detail: info { label } } } }")
+        reordered (grafir/explain s "{ pets { ... on Dog { detail: info { label } }
+                                             ... on Cat { detail: info { extra } } } }")
+        diff (grafir/plan-diff before after)
+        fields (:fields diff)
+        branches [{:path ["pets" :* "detail"] :type-conditions [:Cat]}]]
+    (is (= (pr-str diff) (pr-str (grafir/plan-diff before reordered))))
+    (is (= [{:path ["pets" :* "detail" "extra"] :branches branches}]
+           (mapv #(select-keys % [:path :branches]) (:added fields))))
+    (is (= [{:path ["pets" :* "detail" "label"] :branches branches}]
+           (mapv #(select-keys % [:path :branches]) (:removed fields))))
+    (is (nil? (:changed fields)))))
+
+
+(deftest plan-diff-batching-and-boundaries-test
+  (let [sdl "type Item { score: Int!, } type Query { items: [Item] }"
+        before (grafir/explain (grafir/compile-sdl sdl {:resolvers {:Query {:items unexpected-call}}
+                                                        :batch-resolvers {:Item {:score unexpected-call}}})
+                               "{ items { score } }")
+        after (grafir/explain (grafir/compile-sdl (str/replace sdl "Int!" "Int")
+                                                  {:resolvers {:Query {:items unexpected-call}
+                                                               :Item {:score unexpected-call}}})
+                              "{ items { score } }")
+        diff (grafir/plan-diff before after)
+        change (first (get-in diff [:fields :changed]))]
+    (is (= ["items" :* "score"] (:path change)))
+    (is (true? (:batching-regression? change)))
+    (is (= {:before :batch-resolve :after :resolve} (get-in change [:changes :step])))
+    (is (= {:before ["items" :*] :after ["items" :* "score"]} (get-in change [:changes :null-at])))
+    (is (nil? (get-in (grafir/plan-diff after before) [:fields :changed 0 :batching-regression?]))))
+  (let [query "mutation { b: edit { name } a: save { email } }"
+        before (grafir/explain compiled query)
+        after (grafir/explain compiled query {:ctx {:roles #{:admin}}})
+        diff (grafir/plan-diff before after)
+        email-change (some #(when (= ["a" "email"] (:path %)) %) (get-in diff [:fields :changed]))
+        reordered (grafir/explain compiled "mutation { a: save { email } b: edit { name } }"
+                                  {:ctx {:roles #{:admin}}})]
+    (is (= {:before :denied :after :allowed} (get-in diff [:authorization :status])))
+    (is (= {:before nil :after []} (get-in email-change [:changes :rollback-null-at])))
+    (is (= {:changed? true :mutation-order {:before ["b" "a"] :after ["a" "b"]}}
+           (grafir/plan-diff after reordered)))))

@@ -52,6 +52,17 @@
   (report/plan-report plan))
 
 
+(defn plan-diff
+  "Compares two v1 explain plans offline and returns a compact EDN delta.
+   Equivalent reports return {:changed? false}. Field identity uses the
+   aliased response path and inherited abstract type conditions. Changes show
+   before/after values and numeric cost and depth deltas. A scheduled field
+   that loses batching is marked :batching-regression? true.
+   Omits step IDs, arguments, SQL, policy expressions and request context."
+  [before after]
+  (report/plan-diff before after))
+
+
 (defn execute
   "Executes a GraphQL query string, parsed AST, trusted document entry, or
    pre-compiled Plan IR against compiled-schema."
