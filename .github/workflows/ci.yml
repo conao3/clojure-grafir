@@ -31,5 +31,7 @@ jobs:
             grafir-deps-${{ runner.os }}-
       - name: Run full check suite
         run: nix develop -c make check
+      - name: Exercise the Clantic resolver contract
+        run: nix develop -c make check-contracts
       - name: Verify Clojars JAR and POM artifacts
         run: nix develop -c make jar

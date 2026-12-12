@@ -1,0 +1,5 @@
+{:paths ["src"]
+ :deps {io.github.conao3/grafir {:local/root "../../modules/grafir"}
+        io.github.conao3/clantic
+        {:git/url "https://github.com/conao3/clojure-clantic.git"
+         :git/sha "8888d53a355ab307cb7e3221f53bcba66c0ecf15"}}}

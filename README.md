@@ -123,10 +123,22 @@ effective plan report and measured steps.
 (assert (= [2] (:batch-sizes (second (:steps run)))))
 ```
 
+## Check a change before shipping
+
+From the development checkout, [review all registered operations](docs/operation-review.md)
+against a new schema. A mutation can still validate while returning a new
+error variant the client's fragments never selected. Use `review-operations`
+to find it, and `:budget` to cap planned calls, response nodes and depth.
+
+[Run the Clantic and cljsound example](examples/contracts/README.md) with
+`make check-contracts`. The same player model checks incoming data, defines
+the public GraphQL projection and lets the editor catch a mistyped key.
+
 ## Where to go next
 
 - [Execution analysis and OpenTelemetry](docs/analyze.md) connects a planned field to live calls, batch sizes, PostgreSQL statement counts and trace events.
 - [Generics and typed errors](docs/generics.md) shows how to return a declared business error as GraphQL data and request rollback.
+- [PostgreSQL batch reads](docs/postgres-optimization.md) explains when connections can share a cursor column.
 - [Batching equivalence](docs/optimization.md) explains the Lean proof and the contract a loader must satisfy.
 
 - [Mastering Grafir](https://deva.conao3.com/grafir/) is the guide to building applications with Grafir.
