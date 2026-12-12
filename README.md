@@ -59,7 +59,7 @@ Add [Grafir](https://clojars.org/io.github.conao3/grafir)
 to `deps.edn`. The core package has no JDBC dependency.
 
 ```edn
-{:deps {io.github.conao3/grafir {:mvn/version "0.2.0"}}}
+{:deps {io.github.conao3/grafir {:mvn/version "0.3.0"}}}
 ```
 
 For PostgreSQL reads, also add
