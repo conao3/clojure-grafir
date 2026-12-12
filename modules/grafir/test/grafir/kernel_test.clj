@@ -4,7 +4,9 @@
     [clojure.test.check.clojure-test :refer [defspec]]
     [clojure.test.check.generators :as gen]
     [clojure.test.check.properties :as prop]
-    [grafir.kernel :as kernel]))
+    [grafir.generated.grafir.shaper :as shaper]
+    [grafir.kernel :as kernel]
+    [leanfran.runtime :as rt]))
 
 
 ;; has-cycle?
@@ -203,6 +205,23 @@
 
 (def ^:private gen-root
   (gen/fmap (fn [kids] {:children (name-children kids)}) (gen/vector gen-node 0 4)))
+
+
+(defspec generated-wrapper-agreement 400
+  (prop/for-all [tree gen-root]
+                (let [{:keys [specs raw auth] :as input} (#'kernel/lower-result tree)]
+                  (= (shaper/shape specs raw auth 0)
+                     (rt/to-clj [:ref "Grafir.Shaper.ShapeResult"] (#'kernel/run-shaper input))))))
+
+
+(deftest preserve-wide-object-order-test
+  (doseq [n [0 1 7 8 9 24]]
+    (let [names (mapv #(keyword (str "field" %)) (range n))
+          fields (mapv (fn [k] {:name k :value 1}) names)
+          tree {:children (cond-> fields (pos? n) (conj {:name (first names) :value 2}))}
+          data (:data (kernel/shape-result tree))]
+      (is (= names (vec (keys data))))
+      (when (pos? n) (is (= 2 (get data (first names))))))))
 
 
 (defn- update-nodes

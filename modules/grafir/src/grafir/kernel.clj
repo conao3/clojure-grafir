@@ -7,7 +7,8 @@
   (:require
     [grafir.generated.grafir.cost :as cost]
     [grafir.generated.grafir.cycle :as cycle]
-    [grafir.generated.grafir.shaper :as shaper]))
+    [grafir.generated.grafir.shaper :as shaper]
+    [leanfran.runtime :as rt]))
 
 
 ;; Cycle detection
@@ -132,31 +133,77 @@
 
 (defn- build-ordered-object
   [response-keys lift children]
-  (if (empty? children)
-    {}
-    (let [{:keys [order vals]}
-          (reduce (fn [{:keys [order vals] :as acc} c]
-                    (let [k (nth response-keys c)
-                          v (lift c)]
-                      (if (contains? vals k)
-                        (assoc-in acc [:vals k] v)
-                        {:order (conj order k)
-                         :vals (assoc vals k v)})))
-                  {:order [] :vals {}}
-                  children)]
-      (apply array-map (mapcat (fn [k] [k (get vals k)]) order)))))
+  ;; PersistentArrayMap retains insertion order up to eight distinct keys.
+  ;; Preserve order even past that threshold, with the last duplicate winning.
+  (if (<= (count children) 8)
+    (reduce (fn [m i] (assoc m (nth response-keys i) (lift i))) (array-map) children)
+    (let [entries (java.util.LinkedHashMap.)]
+      (doseq [i children]
+        (.put entries (nth response-keys i) (lift i)))
+      (apply array-map (mapcat (juxt key val) entries)))))
+
+
+;; Specialize the conversion at the pinned generated boundary. Check the
+;; layout once, before any request. Never guess field offsets after codegen.
+(defn- check-layout!
+  [type expected]
+  (let [descriptor (get (rt/registered-types) (str "Grafir.Shaper." type))]
+    (when-not (= expected (or (:ctors descriptor) (:fields descriptor)))
+      (throw (ex-info "Unexpected generated shaper layout" {:type type})))))
+
+
+(check-layout! "AuthDecision" [:allow :silent-mask :deny-error])
+
+
+(check-layout! "FieldSpec" [[:name [:obj 0] :string]
+                            [:is-non-null [:scalar 0] :bool]
+                            [:is-internal [:scalar 1] :bool]])
+
+
+(check-layout! "RawNode" [[:spec-idx [:obj 0] :nat]
+                          [:val-tag [:obj 1] :nat]
+                          [:is-null [:scalar 0] :bool]
+                          [:children [:obj 2] [:array :nat]]])
+
+
+(check-layout! "ShapeResult" [[:data-null [:scalar 0] :bool]
+                              [:nodes [:obj 0] [:array [:ref "Grafir.Shaper.ShapedNode"]]]
+                              [:errors [:obj 1] [:array [:ref "Grafir.Shaper.ShapeError"]]]])
+
+
+(check-layout! "ShapedNode" [[:spec-idx [:obj 0] :nat]
+                             [:val-tag [:obj 1] :nat]
+                             [:is-null [:scalar 0] :bool]
+                             [:visible [:scalar 1] :bool]
+                             [:children [:obj 2] [:array :nat]]])
+
+
+(defn- run-shaper
+  "Lowered indices are non-negative and children are already vectors.
+   Pass them to the same generated function called by shaper/shape."
+  [{:keys [specs raw auth]}]
+  (#'shaper/lean--Grafir-Shaper-shape
+   (mapv (fn [{:keys [name is-non-null is-internal]}]
+           (doto (rt/ctor 0 1 2 name)
+             (rt/sset! 0 (if is-non-null 1 0))
+             (rt/sset! 1 (if is-internal 1 0)))) specs)
+   (mapv (fn [{:keys [spec-idx val-tag children is-null]}]
+           (doto (rt/ctor 0 3 1 spec-idx val-tag children)
+             (rt/sset! 0 (if is-null 1 0)))) raw)
+   (mapv #(case % :allow 0 :silent-mask 1 :deny-error 2) auth)
+   0))
 
 
 (defn- lift-data
   [{:keys [kinds values] response-keys :keys} nodes idx]
   (letfn [(lift
             [i]
-            (let [{:keys [is-null val-tag children]} (nth nodes i)]
-              (when-not is-null
+            (let [node (nth nodes i)]
+              (when (zero? (rt/sproj node 0))
                 (case (nth kinds i)
-                  :object (build-ordered-object response-keys lift children)
-                  :list (mapv lift children)
-                  :leaf (nth values (dec val-tag))))))]
+                  :object (build-ordered-object response-keys lift (rt/proj node 2))
+                  :list (mapv lift (rt/proj node 2))
+                  :leaf (nth values (dec (rt/proj node 1)))))))]
     (lift idx)))
 
 
@@ -172,15 +219,15 @@
   built from the kernel result only, so the values of masked and denied fields
   never reach it."
   [root-tree]
-  (let [{:keys [specs raw auth] :as lowered} (lower-result root-tree)
-        result (shaper/shape specs raw auth 0)
+  (let [{:keys [auth] :as lowered} (lower-result root-tree)
+        result (run-shaper lowered)
         errors (mapv (fn [{:keys [node-idx path]}]
                        {:message (if (= :deny-error (nth auth node-idx))
                                    "Not authorized"
                                    "Cannot return null for non-nullable field")
                         :path (lift-path path)})
-                     (:errors result))
-        data (when-not (:data-null result)
-               (lift-data lowered (:nodes result) 0))]
+                     (rt/to-clj [:array [:ref "Grafir.Shaper.ShapeError"]] (rt/proj result 1)))
+        data (when (zero? (rt/sproj result 0))
+               (lift-data lowered (rt/proj result 0) 0))]
     (cond-> {:data data}
       (seq errors) (assoc :errors errors))))

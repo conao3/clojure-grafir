@@ -79,6 +79,19 @@ Outer Clojure namespaces use idiomatic EDN maps and keywords. Before entering th
      - **Non-Null invariant and bubbling**: no `null` appears in a Non-Null slot; nulling or `denyError` on a Non-Null field propagates `null` up to the nearest nullable ancestor (or sets `dataNull = true`).
      - **Error recording**: `silentMask` emits 0 errors; `denyError` emits 1 error with the exact path.
 
+## Shaper conversion on the JVM
+
+`grafir.kernel` specializes the conversion for the pinned leanfran layout.
+It checks the generated field descriptors and authorization constructor order
+at namespace load. It constructs field specs and raw nodes directly, passes
+already indexed children to the generated shape function, and reads only
+the projected children and value tags needed to rebuild the response.
+The same generated function still decides masking, visibility, errors
+and null propagation. The adapter depends on its private generated entry
+point and must be reviewed on generator upgrades. The conversion is part
+of the trusted code. A randomized test compares the full internal result
+with the generic generated wrapper on the same lowered trees.
+
 ## Trusted Computing Base (TCB) and Proof Assumptions
 
 ### Mechanically proved
