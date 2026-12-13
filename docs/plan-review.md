@@ -1,19 +1,14 @@
 # Review a GraphQL plan in CI
 
-A leaderboard can return exactly the same data after a change that replaces
-one batch load with a lookup per user. A response test can pass in both
-cases. Use `grafir.core/plan-diff` to see the change and `plan-report` to
-test the behavior you want to keep.
+Two schema revisions can return identical JSON while one replaces a single batch query with one lookup per user. Response-only tests pass in both cases. Use `grafir.core/plan-diff` to surface structural regressions between revisions, and use `grafir.core/plan-report` to pin the batching, cost, and nullability behavior you want to keep.
 
-Run these blocks in order in a REPL started with `clojure -M` at the root
-of a checkout or with Grafir 0.3.0 or later. Both review functions take
-plans from `explain`. Use [analyze](analyze.md) for real execution counts.
+This guide covers single-operation review (available in Grafir 0.3.0 and later). To audit a full trusted-document store or enforce admission budgets, see [operation review and budgets](operation-review.md). For live call counts and timing, see [execution analysis](analyze.md).
+
+Run the Clojure blocks below in order in a REPL started with `clojure -M` at the repository root or against Grafir 0.3.0+.
 
 ## Hold the request constant
 
-Use the same operation, variables and caller for both versions of the
-schema. Here the only difference is the binding for `User.score`. A throwing
-resolver makes accidental execution visible.
+Compare two schema versions against the same operation, variables, and caller context. In this fixture, only the loader binding on `User.score` changes, and the throwing resolver confirms that planning performs no I/O.
 
 ```clojure
 (require '[grafir.core :as grafir]
@@ -52,17 +47,13 @@ resolver makes accidental execution visible.
                                :step {:before :resolve :after :batch-resolve}}}]}}
 ```
 
-The path uses response names, including aliases. Each `:*` stands for a
-list index. For selections under fragments, check `:branches` too. Two
-selections can share a response path and apply to different runtime types.
+Response paths use output names, including aliases, with `:*` standing for a list slot. When a query selects fields inside fragments, inspect `:branches` as well because two selections can share a response path across different runtime types.
 
-The diff omits unchanged sections. Both plans allow the operation and
-bound its cost at 152 nodes. The root and list contribute two nodes, and
-each of 50 users contributes one item, one ID and one score.
+`plan-diff` omits unchanged attributes. Both plans authorize the operation and bound the response at 152 nodes: 1 for the root, 1 for the list, and 3 per user (`User`, `id`, and `score`) across 50 users.
 
-## Reproduce a regression
+## Reproduce a batching regression
 
-Reverse the comparison to simulate a pull request that drops batching.
+Swap the two arguments to simulate a pull request that replaces `:batch-resolve` with `:resolve`.
 
 ```clojure
 (def regression (grafir/plan-diff after before))
@@ -74,17 +65,11 @@ Reverse the comparison to simulate a pull request that drops batching.
 [["users" :* "score"]]
 ```
 
-A matched field that loses batching and still has a scheduled step is
-flagged. A new field can introduce its own per-parent resolver without
-losing a previous batch step. Review `:added` and `:removed` as well,
-especially if an alias changed.
+Grafir sets `:batching-regression? true` whenever a matched field drops from a batched step to an unbatched scheduled step. A brand-new field can introduce a per-parent resolver without matching a prior batch step, so review `:added` and `:removed` alongside `:changed`, in particular when a query renames an alias.
 
-## Keep the decision in a test
+## Pin the decision in a test
 
-For a permanent check, use your application's compiled schema for `after`.
-You can drop the old schema once the change lands. Look up the selection
-by path so an unrelated field can move without breaking the test. Checking
-the number of matches also catches a missing selection.
+Once a change lands, you can drop the baseline schema and assert the target plan against your application schema in `clojure.test`. Looking up the selection by response path lets unrelated fields move without breaking the test, and asserting `(count rows)` catches missing or duplicated paths.
 
 ```clojure
 (deftest leaderboard-plan
@@ -103,27 +88,16 @@ the number of matches also catches a missing selection.
   (throw (ex-info "Plan review failed" {})))
 ```
 
-The last form makes a standalone script exit with an error on failure.
-Omit it when your test runner discovers `deftest` forms. To see the test
-fail, replace `after` with `before` in the call to `plan-report`. The
-batching assertion fails even though the cost assertion passes.
+The final `when-not` form causes a standalone script to fail with a non-zero exit status; omit it when a test runner discovers `deftest` forms. Replacing `after` with `before` breaks the `:batch-resolve` assertion while the cost bound still passes.
 
-The nullability assertion records a product decision. With `score: Int!`
-and `users: [User!]`, one failed score can null the list. If you want
-other users to survive that error, try `users: [User]` and expect
-`["users" :*]` instead. An empty path `[]` means null root data. For
-mutations, inspect `:rollback-null-at` separately if a transaction wrapper
-can roll back the root field.
+The `:null-at` assertion captures a product contract. With `score: Int!` and `users: [User!]`, a single score failure nulls the whole `users` list. Changing the list element to nullable (`users: [User]`) moves `:null-at` to `["users" :*]` so other users survive; an empty path `[]` means the entire `data` map becomes `null`. For mutations wrapped in transactions, inspect `:rollback-null-at` as well.
 
-## What still needs a separate test?
+## Checks outside a plan diff
 
-| Question | How to check |
+| Question | How to verify |
 |---|---|
-| Does the loader issue one query? | Count calls at the data source with representative rows. A batch loader can loop internally. `:max-parents` bounds parent positions, and `:cost-bound` bounds nodes under the planned list limits. Neither measures SQL calls or latency. |
-| Did the SQL change? | For PostgreSQL, inspect `:pg/sql` on the original `:plan/steps` and test against PostgreSQL. The diff omits SQL and argument values. Keep raw plans private because parameters can contain request data. |
-| Can the caller see the right records? | Compare authorization checks for each role, then execute against allowed and denied records. An allowed operation can still have dynamic checks. The diff omits policy expressions and request context. |
+| Does the loader issue one downstream query? | Count calls at the data source with representative rows. A batch loader can still loop inside its body; `:max-parents` bounds parent positions and `:cost-bound` bounds shaped nodes, neither of which counts SQL queries or latency. |
+| Did the generated SQL change? | Inspect `:pg/sql` on `:plan/steps` and run integration tests against PostgreSQL. Plan diffs omit SQL and argument values; keep raw plans private because parameters can carry user input. |
+| Can each role see the right records? | Diff plans across representative roles, then execute against allowed and denied rows. An `:allowed` operation can still contain dynamic per-record checks, and diffs omit policy expressions and request contexts. |
 
-`{:changed? false}` means the compared attributes match. Resolver code
-can change without changing any of them. See the
-[report reference](architecture.md#offline-plan-reports) for field details
-and [performance notes](performance.md) for runtime measurements.
+A `{:changed? false}` diff confirms that the compared plan attributes match, even if resolver code changed underneath. See the [offline plan report reference](architecture.md#offline-plan-reports) for all report keys and [performance measurements](performance.md) for latency methodology.

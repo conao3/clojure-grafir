@@ -1,21 +1,21 @@
 # Schema generics and typed business errors
 
-Use generics in the `:type` of an EDN output field. Grafir expands each expression at schema compilation. GraphQL operations, introspection, and SDL export use the resulting concrete types, so clients can use ordinary fragments and GraphQL code generators.
+Grafir supports generic type expressions inside the `:type` of an EDN output field and expands them into concrete GraphQL objects and unions at schema compilation time. Operations, introspection, and SDL export see standard GraphQL types, so clients can use ordinary inline fragments and code generators.
 
-| EDN type | Concrete type | GraphQL fields or members |
+| EDN expression | Generated GraphQL type | Fields or members |
 | --- | --- | --- |
 | `[:edge :User]` | `UserEdge` | `node: User!`, `cursor: String!` |
 | `[:connection :User]` | `UserConnection` | `edges: [UserEdge!]!`, `pageInfo: PageInfo!` |
 | `[:page :User]` | `UserPage` | `items: [User!]!`, `totalCount: Int!` |
 | `[:result :User [:Conflict :Invalid]]` | `UserOrConflictOrInvalidResult` | Union of `User`, `Conflict`, and `Invalid` |
 
-`PageInfo` has `hasNextPage: Boolean!`, `hasPreviousPage: Boolean!`, `startCursor: String`, and `endCursor: String`. The resolver supplies the data, including cursors and counts. The normal schema `:default-list-max` bounds generated `edges` and `items` fields.
+`PageInfo` defines `hasNextPage: Boolean!`, `hasPreviousPage: Boolean!`, `startCursor: String`, and `endCursor: String`. Your resolver supplies the data, cursors, and counts, and the schema's `:default-list-max` bounds the generated `edges` and `items` lists.
 
-Generic arguments must name declared object types. A result requires at least one error type, and every union member must be distinct. The success name comes first in the generated name, followed by the alphabetically sorted error names, joined by `Or` and followed by `Result`. Repeated instantiations share their concrete types, including any dependencies. A collision with a declared GraphQL type or a different instantiation is a schema error. `:list` and `:non-null` can wrap generic expressions.
+Generic arguments must refer to declared object types. A `:result` expression needs at least one error type, and all union members must be distinct. Grafir names a `:result` union by placing the success type first, appending the error types sorted in A-Z order joined by `Or`, and ending with `Result`. Repeated instantiations share one concrete type (and any generated dependencies), while a name collision with an explicit type or a conflicting instantiation fails schema compilation. You can wrap generic expressions in `:list` and `:non-null`.
 
 ## Field-specific results
 
-Use `:errors` on an output field whose success type is a single object. A `:non-null` wrapper on that success type becomes a `:non-null` wrapper on the generated result union. The union takes its name from the field with its initial letter capitalized and `Result` appended. Outside the query and mutation roots, Grafir prefixes this name with the parent type and an underscore. If the parent type is named `_`, an additional `Type` prefix keeps the generated name outside the reserved `__` namespace.
+Add `:errors` to an output field whose success type is a single object to generate a union named for that field rather than its member list. A `:non-null` wrapper on the success type moves onto the generated union. Grafir capitalizes the field name and appends `Result` on root query and mutation fields, and prefixes `<ParentType>_` on nested types (adding a `Type` prefix if the parent type has name `_` so the result stays out of GraphQL's reserved `__` prefix).
 
 ```clojure
 (require '[grafir.core :as grafir])
@@ -53,11 +53,11 @@ Use `:errors` on an output field whose success type is a single object. A `:non-
                                    }")))
 ```
 
-Return a plain map for a successful result. Use `grafir/business-error` with the declared error type and a payload map. Grafir includes selected business error fields in `data`. Returning a business error the field did not declare produces a masked execution error at that field's GraphQL path. Unexpected resolver exceptions follow the usual GraphQL execution error handling.
+Return a plain map for a successful outcome, or call `grafir/business-error` with a declared error type keyword and payload map. Grafir resolves selected business-error fields inside `data`. Returning an undeclared error type produces a masked execution error at the field's GraphQL path, and unexpected exceptions follow standard execution error handling.
 
 ## Transaction rollback
 
-Pass `{:rollback? true}` to `grafir/business-error` from a root mutation resolver to request rollback. With `:wrap-mutation`, Grafir resolves the error's selection set inside the transaction, then throws a rollback signal through the wrapper. Let the wrapper propagate the signal so its transaction can roll back. Grafir returns the shaped typed error after rollback if execution of the field and its selection set succeeded. A root mutation without a wrapper still returns the typed error. The application supplies any transaction wrapper.
+Pass `{:rollback? true}` as the third argument to `grafir/business-error` in a root mutation resolver when a rejected command must undo its database changes. With `:wrap-mutation`, Grafir resolves the error's selected fields inside the open transaction, then throws a rollback signal through your wrapper. Let that signal propagate so the transaction rolls back; Grafir catches it outside the wrapper and returns the shaped typed error as `data` if its selection succeeded. Without `:wrap-mutation`, Grafir still returns the typed error, while any writes committed by the resolver remain in place.
 
 ```clojure
 (defn duplicate-user

@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://clojars.org/io.github.conao3/grafir"><img src="https://img.shields.io/clojars/v/io.github.conao3/grafir.svg" alt="Clojars"></a>
   <a href="https://github.com/conao3/clojure-grafir/releases"><img src="https://img.shields.io/github/v/release/conao3/clojure-grafir" alt="GitHub Release"></a>
-  <a href="https://github.com/conao3/clojure-grafir/actions/workflows/ci.yml"><img src="https://github.com/conao3/clojure-grafir/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
+  <a href="https://github.com/conao3/clojure-grafir/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/clojure-grafir" alt="License: Apache-2.0"></a>
   <a href="modules/grafir/deps.edn"><img src="https://img.shields.io/badge/Clojure-1.12.8-5881D8" alt="Clojure 1.12.8"></a>
   <a href="lean/lean-toolchain"><img src="https://img.shields.io/badge/Lean-v4.35.0-blue" alt="Lean v4.35.0"></a>
@@ -14,67 +14,48 @@
 
 # Grafir
 
-A leaderboard returns 50 users. Someone adds `score` to the query. Could the
-score resolver now run 50 times? Could one failed score hide all 50 users?
+Suppose a leaderboard returns 50 users and a pull request adds `score` to the query. Before deploying, you need to know two things: whether the score resolver now runs 50 times instead of once, and whether a single failed score can wipe out the entire list.
 
-Grafir is a GraphQL engine for JVM Clojure. It compiles a query or mutation
-into an **EDN execution plan** before calling a resolver. You can answer both
-questions in the REPL and keep the answers in a test.
+Grafir is a GraphQL engine for JVM Clojure that compiles each query or mutation into an **EDN execution plan** before calling a resolver. You can inspect that plan in the REPL, diff two plans in code review, and enforce the result in CI.
 
-[Open the Playground](https://deva.conao3.com/grafir/playground) to compare
-eight recorded runs in your browser. To edit the query and run it on Grafir,
-start the [local Playground](docs/playground.md) with `make playground`.
+[Open the online Playground](https://deva.conao3.com/grafir/playground) to compare eight recorded runs in your browser, or start the [local Playground](docs/playground.md) with `make playground` to edit queries against a live schema.
+
+[Try it offline](#try-it-offline) | [Installation](#installation) | [Run a query](#run-a-query) | [Mastering Grafir](https://deva.conao3.com/grafir/)
 
 ## Try it offline
 
-From a checkout of `master`, run the [leaderboard demo](examples/plan_report.clj)
-with the Clojure CLI. Once dependencies are cached, it runs offline. The
-resolvers throw if called. You need no server, database or Lean installation.
+From a checkout of `master`, run the [leaderboard demo](examples/plan_report.clj) with the Clojure CLI. With cached dependencies, the script runs offline without a server, database, or Lean installation, and its resolvers throw if invoked.
 
 ```sh
 clojure -M examples/plan_report.clj
 ```
 
-The demo plans `{ users(limit: 50) { id score } }` twice. Compare the
-`score` rows from the two reports.
+The demo plans `{ users(limit: 50) { id score } }` against two versions of the schema, switching `User.score` from `:resolve` to `:batch-resolve`.
 
 | Plan | `:path` | `:step` | `:max-parents` | `:null-at` | Cost bound |
 |---|---|---|---:|---|---:|
 | Before | `["users" :* "score"]` | `:resolve` | 50 | `["users"]` | 152 |
 | After | `["users" :* "score"]` | `:batch-resolve` | 50 | `["users"]` | 152 |
 
-The first resolver can run once per user. The second receives the distinct
-parents together in one call and can fetch all scores at once. **The cost
-bound stays at 152** because it counts response nodes. The number of database
-queries depends on what the loader does.
+In the first plan, Grafir can call the resolver once per user. In the second, Grafir groups distinct parents into a single batch call so the loader can fetch scores in one round trip. **The cost bound stays at 152** because it bounds response nodes rather than database queries.
 
-A failed score can still null the entire list. Both `score: Int!` and the
-items of `users: [User!]` are Non-Null, so the error propagates to `users`.
-
-[Compare plans in CI](docs/plan-review.md) | [Install](#installation) | [Run a query](#run-a-query) | [Mastering Grafir](https://deva.conao3.com/grafir/)
+Both plans report `:null-at ["users"]` because `score: Int!` and the elements of `users: [User!]` are Non-Null, so one missing score nulls the entire list.
 
 ## Installation
 
-Add [Grafir](https://clojars.org/io.github.conao3/grafir)
-to `deps.edn`. The core package has no JDBC dependency.
+Add [`io.github.conao3/grafir`](https://clojars.org/io.github.conao3/grafir) to `deps.edn`. The core library has no JDBC dependency.
 
 ```edn
 {:deps {io.github.conao3/grafir {:mvn/version "0.3.0"}}}
 ```
 
-For PostgreSQL reads, also add
-[`io.github.conao3/grafir-pg`](https://clojars.org/io.github.conao3/grafir-pg)
-at the same version. It plans parameterized SQL for batched reads, including
-per-parent limits, row filters and column masks.
+For batched PostgreSQL reads with per-parent limits, row filters, and column masks, add [`io.github.conao3/grafir-pg`](https://clojars.org/io.github.conao3/grafir-pg) at the same version.
 
-The plan review, analysis and generic type examples require Grafir 0.3.0 or
-later. To use the local modules from source, start `clojure -M` at the
-repository root.
+Plan review, execution analysis, and generic output types require Grafir 0.3.0 or later. Start `clojure -M` at the repository root to use the local source modules, including APIs added after 0.3.0.
 
 ## Run a query
 
-This schema keeps the scores in memory. The batch loader receives a collection
-of parents and returns one score per parent in the same order.
+The schema below keeps scores in memory. A `:batch-resolve` loader receives the distinct parent maps for a level and returns one score per parent in the same order.
 
 ```clojure
 (require '[grafir.core :as grafir])
@@ -102,8 +83,7 @@ of parents and returns one score per parent in the same order.
 [:resolve :batch-resolve]
 ```
 
-The plan is a Clojure map. You can inspect `:plan/auth` or check
-`:plan/cost-bound` before handing the same plan to the executor.
+Because `plan` is an ordinary Clojure map, you can check `:plan/auth` or `:plan/cost-bound` before passing that plan to `execute`.
 
 ```clojure
 (prn (grafir/execute schema plan))
@@ -113,9 +93,7 @@ The plan is a Clojure map. You can inspect `:plan/auth` or check
 {:data {:users [{:id "ada" :score 42} {:id "lin" :score 37}]}}
 ```
 
-To measure one execution, replace `execute` with `analyze`. It runs the
-operation, including any writes, and returns the response together with the
-effective plan report and measured steps.
+To compare the plan against live measurements, call `analyze` instead of `execute`. It runs the operation once, including writes, and returns the GraphQL response alongside the effective plan report and per-step counts.
 
 ```clojure
 (def run (grafir/analyze schema plan))
@@ -123,53 +101,45 @@ effective plan report and measured steps.
 (assert (= [2] (:batch-sizes (second (:steps run)))))
 ```
 
-## Check a change before shipping
+## Check changes before shipping
 
-From the development checkout, [review all registered operations](docs/operation-review.md)
-against a new schema. A mutation can still validate while returning a new
-error variant the client's fragments never selected. Use `review-operations`
-to find it, and `:budget` to cap planned calls, response nodes and depth.
+From the development checkout, [review registered operations](docs/operation-review.md) against a candidate schema before deployment. When a mutation adds a new business error variant, existing client operations still validate, yet old fragments fail to select payload fields for that variant. `review-operations` flags those unselected variants alongside plan diffs and `:budget` violations for step calls, response nodes, and depth.
 
-[Run the Clantic and cljsound example](examples/contracts/README.md) with
-`make check-contracts`. The same player model checks incoming data, defines
-the public GraphQL projection and lets the editor catch a mistyped key.
+You can also run the [Clantic and cljsound integration example](examples/contracts/README.md) with `make check-contracts` to share one player model across runtime decoding, GraphQL schema exposure, and static type checking.
 
-## Where to go next
+## Documentation
 
-- [Execution analysis and OpenTelemetry](docs/analyze.md) connects a planned field to live calls, batch sizes, PostgreSQL statement counts and trace events.
-- [Generics and typed errors](docs/generics.md) shows how to return a declared business error as GraphQL data and request rollback.
-- [PostgreSQL batch reads](docs/postgres-optimization.md) explains when connections can share a cursor column.
-- [Batching equivalence](docs/optimization.md) explains the Lean proof and the contract a loader must satisfy.
+### Guides
 
-- [Mastering Grafir](https://deva.conao3.com/grafir/) is the guide to building applications with Grafir.
-- [Plan review](docs/plan-review.md) shows how to compare two plans and catch a lost batch loader in CI.
-- [Architecture](docs/architecture.md) covers native schemas, Malli overlays, GraphQL SDL, authorization, the Ring handler and the PostgreSQL adapter.
-- [Performance](docs/performance.md) explains how to measure runtime behavior.
+- [Mastering Grafir](https://deva.conao3.com/grafir/): full guide to planning, batching, authorization, mutations, PostgreSQL, HTTP, Apollo Client, and verification.
+- [Plan review](docs/plan-review.md): compare two plans with `plan-diff` and guard batching and nullability in CI.
+- [Operation review and budgets](docs/operation-review.md): check registered trusted operations against a candidate schema and enforce execution budgets.
+- [Execution analysis and OpenTelemetry](docs/analyze.md): join planned steps to live calls, batch sizes, PostgreSQL statement counts, and trace spans.
+- [Schema generics and typed errors](docs/generics.md): declare connections, pages, and typed business error unions with transaction rollback.
+- [Local Playground](docs/playground.md): run and edit leaderboard queries in a browser with offline SQL previews.
+
+### Reference and internals
+
+- [Architecture](docs/architecture.md): repository layout, verified kernel boundary, schema frontends, adapter protocols, HTTP handler, and PostgreSQL compiler.
+- [Batching equivalence](docs/optimization.md): Lean 4 model of read batching and the contract a loader must satisfy.
+- [PostgreSQL batch reads](docs/postgres-optimization.md): shared cursor projections and batched connection assembly.
+- [Performance](docs/performance.md): paired cloud benchmarks comparing Grafir revisions and Lacinia.
 
 ## Scope and verification
 
-Grafir supports queries and mutations. Subscriptions, federation, `@defer`
-and `@stream` are outside its scope.
+Grafir supports GraphQL queries and mutations. Subscriptions, federation, `@defer`, and `@stream` remain outside its scope.
 
-[Lean 4 proofs](lean/) cover cycle detection, the node bound when lists
-respect their limits, and response shaping, including null propagation and
-the exclusion of internal and denied values. The proofs assume correct inputs
-to the kernel. Parsing, policy evaluation, conversion to kernel inputs,
-code generation and SQL execution remain outside the
-[proof boundary](docs/architecture.md#trusted-computing-base-tcb-and-proof-assumptions).
-The generated Clojure ships with Grafir.
+[Lean 4 proofs](lean/) verify cycle detection, the static response-node bound when lists honor their limits, batching response equivalence, and response shaping (including Non-Null bubbling, internal field pruning, and non-interference for masked or denied fields). Parsing, authorization evaluation, Clojure-to-kernel conversion, code generation, and SQL execution sit outside the [proof boundary](docs/architecture.md#trusted-computing-base-tcb-and-proof-assumptions). The generated Clojure code ships in the repository, so runtime deployments need no Lean toolchain.
 
 ## Contributing
 
-Read the [charter](CHARTER.md) and [requirements](REQUIREMENTS.md) before
-changing behavior. The development shell provides JDK 25, Clojure 1.12,
-Lean, Node.js and PostgreSQL.
+Read [CHARTER.md](CHARTER.md) and [REQUIREMENTS.md](REQUIREMENTS.md) before changing behavior. The Nix development shell provides JDK 25, Clojure 1.12, Lean, Node.js, and PostgreSQL.
 
 ```sh
 nix develop
 make test-core   # Core unit and property tests
-make check       # Full checks, including graphql-js and PostgreSQL tests
+make check       # Full checks, including graphql-js oracle and PostgreSQL tests
 make audit       # Mutation audit for the Lean kernel
 ```
 
-Grafir is licensed under the [Apache License 2.0](LICENSE).
+Grafir is available under the [Apache License 2.0](LICENSE).
