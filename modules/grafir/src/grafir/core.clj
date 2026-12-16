@@ -88,7 +88,8 @@
 
 (defn execute
   "Executes a GraphQL query string, parsed AST, trusted document entry, or
-   pre-compiled Plan IR against compiled-schema."
+   pre-compiled Plan IR against compiled-schema. Set :error-locations? true
+   to include source locations on execution errors."
   ([compiled-schema query]
    (exec/execute compiled-schema query))
   ([compiled-schema query opts]

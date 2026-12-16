@@ -576,6 +576,17 @@
    (coerce-input-value* schema type-expr value (vec path))))
 
 
+(defn- coerce-provided-variable
+  [schema type-expr value path loc]
+  (try
+    (coerce-input-value* schema type-expr value path)
+    (catch clojure.lang.ExceptionInfo e
+      (let [data (ex-data e)]
+        (if (and loc (= :coercion (:grafir/error-kind data)) (empty? (:locations data)))
+          (throw (ex-info (ex-message e) (assoc data :locations [loc]) e))
+          (throw e))))))
+
+
 (defn coerce-variable-values
   "Coerces a raw variable map against an operation's variable-definitions AST.
    Returns a map keyed by variable name string."
@@ -594,7 +605,7 @@
                         (throw (coercion-error (str "Variable '$" name "' cannot be null")
                                                [name] loc))
                         (assoc acc name nil))
-                      (assoc acc name (coerce-input-value* schema type-expr v [name]))))
+                      (assoc acc name (coerce-provided-variable schema type-expr v [name] loc))))
                   (cond
                     (some? default-value)
                     (assoc acc name (coerce-literal* schema type-expr default-value {} [name]))

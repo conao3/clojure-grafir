@@ -999,63 +999,6 @@
 
 
 ;; ---------------------------------------------------------------------------
-;; Error Locations
-;; ---------------------------------------------------------------------------
-
-(defn- field-nodes
-  "The field nodes of selection-set with inline fragments and fragment
-   spreads expanded, in document order."
-  [fragments selection-set]
-  (mapcat (fn [sel]
-            (case (:kind sel)
-              :field [sel]
-              :inline-fragment (field-nodes fragments (:selection-set sel))
-              :fragment-spread (field-nodes fragments (:selection-set (get fragments (:name sel))))
-              []))
-          (:selections selection-set)))
-
-
-(defn- path-location
-  "The location of the first field node answering response path in
-   operation, or nil."
-  [fragments operation path]
-  (loop [selection-set (:selection-set operation)
-         [seg & more] path
-         loc nil]
-    (cond
-      (nil? seg) loc
-      (integer? seg) (recur selection-set more loc)
-      :else (if-let [field (first (filter #(= seg (or (:alias %) (:name %)))
-                                          (field-nodes fragments selection-set)))]
-              (recur (:selection-set field) more (:loc field))
-              loc))))
-
-
-(defn- locate-errors
-  "Attaches the field location to every execution error of result that has a
-   path but no locations, using the source document recorded on the plan."
-  [result compiled-plan]
-  (let [source (:grafir/source (meta compiled-plan))
-        doc (:ast source)
-        operation (when doc
-                    (document-operation source (get-in (meta compiled-plan) [:grafir/plan-opts :operation-name])))]
-    (if (and operation (seq (:errors result)))
-      (let [fragments (into {}
-                            (keep (fn [d] (when (= :fragment-definition (:kind d)) [(:name d) d])))
-                            (:definitions doc))]
-        (update result :errors
-                (fn [errs]
-                  (mapv (fn [err]
-                          (if (and (seq (:path err)) (empty? (:locations err)))
-                            (if-let [loc (path-location fragments operation (:path err))]
-                              (assoc err :locations [loc])
-                              err)
-                            err))
-                        errs))))
-      result)))
-
-
-;; ---------------------------------------------------------------------------
 ;; Responses
 ;; ---------------------------------------------------------------------------
 
@@ -1077,10 +1020,8 @@
 
 (defn- result-response
   "Builds the response of an execution result."
-  [{:keys [error-http-extensions? error-locations? result-headers] :as opts} media-type result compiled-plan]
-  (let [result (cond-> result
-                 (and error-locations? compiled-plan) (locate-errors compiled-plan))
-        [ext-status ext-headers] (when error-http-extensions? (http-extension-head (:errors result)))
+  [{:keys [error-http-extensions? result-headers] :as opts} media-type result]
+  (let [[ext-status ext-headers] (when error-http-extensions? (http-extension-head (:errors result)))
         status (cond
                  (some? ext-status) ext-status
                  (contains? result :data) 200
@@ -1178,14 +1119,14 @@
                 (if (and (some? remaining) (<= (long remaining) 0))
                   {:errors [{:message "Execution timed out"
                              :extensions {:code "TIMEOUT"}}]}
-                  (cond-> (exec/execute schema p
-                                        {:ctx ctx
-                                         :timeout-ms remaining
-                                         :on-event on-event
-                                         :on-error on-error
-                                         :wrap-mutation wrap-mutation
-                                         :adapter-ctx adapter-ctx})
-                    error-locations? (locate-errors p)))))))
+                  (exec/execute schema p
+                                {:ctx ctx
+                                 :timeout-ms remaining
+                                 :on-event on-event
+                                 :on-error on-error
+                                 :wrap-mutation wrap-mutation
+                                 :adapter-ctx adapter-ctx
+                                 :error-locations? error-locations?}))))))
         entries))
 
 
@@ -1272,7 +1213,7 @@
                     response status and headers (also with data), and
                     extensions.http is removed from every error
    - :error-locations? when true, execution errors with a path and no
-                    locations get the location of the field at that path
+                    locations get the locations of the applicable field selections
    - :default-error-code extensions.code given to errors without one
    - :format-error  optional (fn [error-map] error-map) applied to every
                     error before encoding
@@ -1331,7 +1272,8 @@
                                              :on-event on-event
                                              :on-error on-error
                                              :wrap-mutation wrap-mutation
-                                             :adapter-ctx adapter-ctx})]
-              (result-response opts media-type exec-result compiled-plan))))
+                                             :adapter-ctx adapter-ctx
+                                             :error-locations? (:error-locations? opts)})]
+              (result-response opts media-type exec-result))))
         (catch Exception t
           (stage-error-response opts request media-type t))))))

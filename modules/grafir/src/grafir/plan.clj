@@ -226,6 +226,7 @@
                                           :type-condition (when conds (peek conds))
                                           :type-conditions conds
                                           :field-def fdef
+                                          :locations (if-let [loc (:loc sel)] [loc] [])
                                           :args (coerce-field-args compiled-schema fdef (:arguments sel) coerced-vars)
                                           :selection-sets (if (:selection-set sel)
                                                             [(:selection-set sel)]
@@ -236,7 +237,9 @@
                                           rkey
                                           [rkey conds])]
                                (if-let [idx (get (:index acc) mkey)]
-                                 (update-in acc [:items idx :selection-sets] into (:selection-sets entry))
+                                 (-> acc
+                                     (update-in [:items idx :selection-sets] into (:selection-sets entry))
+                                     (update-in [:items idx :locations] into (:locations entry)))
                                  (-> acc
                                      (update :items conj entry)
                                      (assoc-in [:index mkey] (count (:items acc))))))))
@@ -432,7 +435,7 @@
         (when-not (contains? explicit-field-names rk)
           (vswap! extra-requires conj rk))))
 
-    (doseq [{:keys [response-key response-name field-name parent-type type-condition type-conditions field-def args selection-sets]} merged-sels]
+    (doseq [{:keys [response-key response-name field-name parent-type type-condition type-conditions field-def args selection-sets locations]} merged-sels]
       (check-deadline! (:deadline-ns pstate))
       (let [field-path (conj path-prefix response-name)
             field-type (:type field-def)
@@ -650,7 +653,9 @@
                                     injected-keys)
                               [])
                 cost-node (cost-node-for field-type factor child-costs)]
-            (vswap! results conj shape-node)
+            (vswap! results conj (if (seq locations)
+                                   (vary-meta shape-node assoc :grafir/locations locations)
+                                   shape-node))
             (vswap! cost-children conj cost-node)))))
 
     ;; Append internal :requires fields for dynamic auth predicates

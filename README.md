@@ -101,6 +101,11 @@ To compare the plan against live measurements, call `analyze` instead of `execut
 (assert (= [2] (:batch-sizes (second (:steps run)))))
 ```
 
+Set `:error-locations? true` on `execute`, `analyze`, or `ring-handler` to include
+source line and column on execution errors. Locations reflect the actual
+field selections after directives and fragment type conditions, while error
+paths retain response aliases and list indices.
+
 ## Check changes before shipping
 
 From the development checkout, [review registered operations](docs/operation-review.md) against a candidate schema before deployment. When a mutation adds a new business error variant, existing client operations still validate, yet old fragments fail to select payload fields for that variant. `review-operations` flags those unselected variants alongside plan diffs and `:budget` violations for step calls, response nodes, and depth.

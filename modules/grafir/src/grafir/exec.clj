@@ -673,6 +673,33 @@
     :else :allow))
 
 
+(defn- record-field-locations!
+  [location-index path sf]
+  (when location-index
+    (when-let [locations (seq (:grafir/locations (meta sf)))]
+      (vswap! location-index assoc path locations))))
+
+
+(defn- attach-field-locations
+  [result location-index]
+  (if (and location-index (seq (:errors result)))
+    (update result :errors
+            (fn [errors]
+              (mapv (fn [{:keys [path locations] :as error}]
+                      (if (and (seq path) (empty? locations))
+                        ;; A failing list item has the location of its enclosing field.
+                        (let [field-path (loop [p (vec path)]
+                                           (if (integer? (peek p))
+                                             (recur (pop p))
+                                             p))]
+                          (if-let [field-locations (get @location-index field-path)]
+                            (assoc error :locations (into [] (distinct) field-locations))
+                            error))
+                        error))
+                    errors)))
+    result))
+
+
 (defn- merge-applicable-shape-fields
   [shape-fields]
   (let [{:keys [order by-key]}
@@ -687,6 +714,9 @@
                                                                             (:static-auth sf)))
                                (seq (:children sf))
                                (update :children (fnil into []) (:children sf))
+
+                               (seq (:grafir/locations (meta sf)))
+                               (vary-meta update :grafir/locations (fnil into []) (:grafir/locations (meta sf)))
 
                                (not (:internal? sf))
                                (assoc :internal? false))))
@@ -717,7 +747,7 @@
   [ectx instances]
   (if (empty? instances)
     {}
-    (let [{:keys [schema all-types ctx field-errors]} ectx
+    (let [{:keys [schema all-types ctx field-errors location-index]} ectx
           ;; Step 1: Determine applicable shape fields & auth decisions per instance
           prepared (java.util.IdentityHashMap.)
           batch-groups (volatile! {})
@@ -734,6 +764,7 @@
                 (mapv (fn [[sf fdef bkey]]
                         (let [decision (eval-dynamic-auth schema ctx parent-val sf fdef)
                               fpath (conj path (:response-name sf))]
+                          (record-field-locations! location-index fpath sf)
                           (when (= :allow decision)
                             (when-not (contains? @batch-groups bkey)
                               (vswap! batch-order conj bkey))
@@ -907,6 +938,7 @@
           internal? (boolean (:internal? sf))
           fdef (lookup-schema-field-def all-types root-type-kw sf)
           decision (eval-dynamic-auth schema ctx nil sf fdef)]
+      (record-field-locations! (:location-index ectx) fpath sf)
       (case decision
         :mask
         {:name rkey :non-null? non-null? :internal? internal? :auth :mask :null? true}
@@ -1042,6 +1074,7 @@
    (mapv (fn [sf]
            (let [sa (:static-auth sf)
                  path [(:response-name sf)]]
+             (record-field-locations! (:location-index ectx) path sf)
              ;; A statically masked root Mutation field still blocks every
              ;; mutation, so it reports an error rather than a silent null.
              (if (or (= :deny sa) (and mutation? (= :mask sa)))
@@ -1157,6 +1190,7 @@
    - :max-cost       optional maximum allowed static cost bound
    - :timeout-ms     optional per-request timeout in milliseconds
    - :on-event       optional telemetry callback (fn [event-map] ...)
+   - :error-locations? add source locations to execution errors with paths
    - :on-error       optional callback (fn [{:keys [throwable path step phase]}] ...)
                      invoked for every unexpected exception that is masked
    - :adapter-ctx    optional extra context merged for data-source adapters
@@ -1173,7 +1207,7 @@
    (execute compiled-schema query-or-plan nil))
   ([compiled-schema query-or-plan opts]
    (let [{:keys [variables operation-name ctx limits max-cost timeout-ms on-event on-error
-                 adapter-ctx wrap-mutation]} opts
+                 adapter-ctx wrap-mutation error-locations?]} opts
          ctx (or ctx {})
          total-t0 (now-ns)
          deadline-ns (when (some? timeout-ms)
@@ -1242,6 +1276,7 @@
              root-fields (get-in p [:plan/shape :fields])
              field-errors (volatile! {})
              deny-codes (volatile! {})
+             location-index (when error-locations? (volatile! {}))
              all-types (introspection/all-types compiled-schema)
              ectx {:schema compiled-schema
                    :all-types all-types
@@ -1256,6 +1291,7 @@
                                         (filter (fn [[_ a]] (adapter/field-value-adapter? a)))
                                         (:adapters compiled-schema))
                    :field-errors field-errors
+                   :location-index location-index
                    :deny-codes deny-codes}
              root-denied? (= :denied (get-in p [:plan/auth :status]))
              result
@@ -1286,7 +1322,8 @@
                      shaped (kernel/shape-result raw-tree)
                      final (-> shaped
                                (merge-shaped-errors @field-errors)
-                               (apply-deny-codes @deny-codes))
+                               (apply-deny-codes @deny-codes)
+                               (attach-field-locations location-index))
                      final (if (and root-denied? (= :mutation op-type))
                              (assoc final :data nil)
                              final)]
