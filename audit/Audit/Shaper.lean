@@ -59,13 +59,16 @@ instance (priority := high) : SampleableExt (Array AuthDecision) :=
 
 instance (priority := high) : Arbitrary String := ⟨Gen.elements ["a", "b", ""] (by decide)⟩
 
+-- Assay shares one deadline across all laws for a mutant. Check the laws over the
+-- whole result before laws whose premises require many draws.
 set_option assay.maxSize 6 in
 #assay Grafir.Shaper.shape Grafir.Shaper.nullTable Grafir.Shaper.fillNull Grafir.Shaper.nullStep
   Grafir.Shaper.walkAcc Grafir.Shaper.mkNodeFast using
-  Grafir.Shaper.shape_non_interference Grafir.Shaper.shape_internal_pruned
-  Grafir.Shaper.shape_non_null_invariant Grafir.Shaper.shape_bubbling
+  Grafir.Shaper.shape_nodes_size Grafir.Shaper.shape_dataNull
   Grafir.Shaper.shape_null_iff Grafir.Shaper.shape_visible_iff Grafir.Shaper.shape_children
-  Grafir.Shaper.shape_error_recording Grafir.Shaper.shape_silentMask_no_error
-  Grafir.Shaper.shape_denyError_records_error Grafir.Shaper.shape_non_null_records_error
-  Grafir.Shaper.shape_null_valTag Grafir.Shaper.shape_allow_value Grafir.Shaper.shape_dataNull
-  Grafir.Shaper.shape_root_visible Grafir.Shaper.shape_root_denied Grafir.Shaper.shape_nodes_size
+  Grafir.Shaper.shape_error_recording Grafir.Shaper.shape_root_denied
+  Grafir.Shaper.shape_denyError_records_error Grafir.Shaper.shape_silentMask_no_error
+  Grafir.Shaper.shape_null_valTag Grafir.Shaper.shape_allow_value Grafir.Shaper.shape_root_visible
+  Grafir.Shaper.shape_non_interference Grafir.Shaper.shape_internal_pruned
+  Grafir.Shaper.shape_bubbling Grafir.Shaper.shape_non_null_records_error
+  Grafir.Shaper.shape_non_null_invariant

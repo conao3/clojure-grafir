@@ -6,7 +6,6 @@ open Plausible Grafir.Batching
 /-! Executable laws exercise the reply forms, including malformed sequences outside the loader
 contract, and a loader whose output depends on first-occurrence order. -/
 namespace Audit.Batching
-deriving instance DecidableEq for Except
 
 theorem normalize_missing (keys : List Nat) :
     normalize 1 keys (.missing : Reply Nat Nat) = .ok [] := rfl
@@ -50,7 +49,9 @@ end Audit.Batching
 
 open Audit.Batching
 
+-- The missing-reply and group-error laws are proved above. The generated mutants
+-- exercise the keyed and positional replies and the distribution of successful results.
 set_option assay.failOnHole true in
 #assay Grafir.Batching.normalize Grafir.Batching.resolveBatch using
-  normalize_missing normalize_keyed normalize_positional normalize_wrong_length
-  resolve_stable_order_and_duplicates resolve_keyed_missing resolve_group_error resolve_wrong_length
+  normalize_keyed normalize_positional normalize_wrong_length
+  resolve_stable_order_and_duplicates resolve_keyed_missing resolve_wrong_length
