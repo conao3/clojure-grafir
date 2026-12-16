@@ -34,9 +34,9 @@ The batching model is audited in Lean. Its runtime correspondence and loader con
 
 ## Commands
 
-- `nix develop`: development shell with JDK 25, Clojure, `clj-kondo`, `cljstyle`, Lean 4, `leanfran`, PostgreSQL, and Node.js.
-- `make check-fast`: `nix fmt -- --ci`, `lake -d lean build --wfail`, `make check-generated`, `clj-kondo`, `cljstyle check`, and `kaocha` unit + `test.check` suites for `grafir` and `grafir-pg` (unit).
-- `make check`: runs `make check-fast` plus `make test-oracle` and `make test-pg` (when PostgreSQL is available).
+- `nix develop`: development shell with JDK 25, Clojure, `clj-kondo`, `cljstyle`, Lean 4, `leanfran`, `leankeel`, PostgreSQL, and Node.js.
+- `make check-fast`: `nix fmt -- --ci`, `lake -d lean build --wfail`, `leankeel` proof-hygiene checks for `lean/` using `lean/leankeel.toml`, `make check-generated`, `clj-kondo`, `cljstyle check`, and `kaocha` unit + `test.check` suites for `grafir` and `grafir-pg` (unit).
+- `make check` runs `make check-fast`, `make test-oracle`, `make test-pg`, `make check-examples`, and `make test-otel`. CI runs this target with `nix develop -c make check`.
 - `make generate`: rebuilds `lean/` and runs `leanfran generate`.
 - `make audit`: runs `lake -d audit build --wfail` (`leanassay` mutation audit).
 - `make test-pg`: runs PostgreSQL integration tests against an ephemeral local PostgreSQL instance.

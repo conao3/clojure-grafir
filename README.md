@@ -138,12 +138,13 @@ Grafir supports GraphQL queries and mutations. Subscriptions, federation, `@defe
 
 ## Contributing
 
-Read [CHARTER.md](CHARTER.md) and [REQUIREMENTS.md](REQUIREMENTS.md) before changing behavior. The Nix development shell provides JDK 25, Clojure 1.12, Lean, Node.js, and PostgreSQL.
+Read [CHARTER.md](CHARTER.md) and [REQUIREMENTS.md](REQUIREMENTS.md) before changing behavior. The Nix development shell provides JDK 25, Clojure 1.12, Lean, `leankeel`, Node.js, and PostgreSQL.
 
 ```sh
 nix develop
 make test-core   # Core unit and property tests
-make check       # Full checks, including graphql-js oracle and PostgreSQL tests
+make check-fast  # Formatting, Lean build and proof hygiene, generated code, lint, and JVM tests
+make check       # Fast checks plus the GraphQL oracle, PostgreSQL, examples, and OpenTelemetry
 make audit       # Mutation audit for the Lean kernel
 ```
 
