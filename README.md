@@ -46,7 +46,7 @@ Both plans report `:null-at ["users"]` because `score: Int!` and the elements of
 Add [`io.github.conao3/grafir`](https://clojars.org/io.github.conao3/grafir) to `deps.edn`. The core library has no JDBC dependency.
 
 ```edn
-{:deps {io.github.conao3/grafir {:mvn/version "0.3.0"}}}
+{:deps {io.github.conao3/grafir {:mvn/version "0.3.1"}}}
 ```
 
 For batched PostgreSQL reads with per-parent limits, row filters, and column masks, add [`io.github.conao3/grafir-pg`](https://clojars.org/io.github.conao3/grafir-pg) at the same version.
