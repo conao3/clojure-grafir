@@ -12,4 +12,4 @@ path = "../lean"
 [[require]]
 name = "assay"
 git = "https://github.com/conao3/lean-leanassay"
-rev = "ae1eacb2a2b8995a2f037323edb676924e899b34"
+rev = "bec28b8c18267608db23af7d22b989170011a2d2"
