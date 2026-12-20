@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="Grafir: Inspectable Plan-IR GraphQL engine for JVM Clojure with a Lean 4 verified kernel" width="880">
+  <img src="docs/assets/banner.png" alt="grafir: Inspectable Plan-IR GraphQL engine for JVM Clojure with a Lean 4 verified kernel" width="880">
 </p>
 
 <p align="center">
@@ -12,7 +12,7 @@
   <a href="https://github.com/conao3/clojure-grafir/stargazers"><img src="https://img.shields.io/github/stars/conao3/clojure-grafir?style=flat" alt="GitHub stars"></a>
 </p>
 
-# Grafir
+# grafir
 
 Suppose a leaderboard returns 50 users and a pull request adds `score` to the query. Before deploying, you need to know two things: whether the score resolver now runs 50 times instead of once, and whether a single failed score can wipe out the entire list.
 
