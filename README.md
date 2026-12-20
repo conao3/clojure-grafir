@@ -16,11 +16,11 @@
 
 Suppose a leaderboard returns 50 users and a pull request adds `score` to the query. Before deploying, you need to know two things: whether the score resolver now runs 50 times instead of once, and whether a single failed score can wipe out the entire list.
 
-Grafir is a GraphQL engine for JVM Clojure that compiles each query or mutation into an **EDN execution plan** before calling a resolver. You can inspect that plan in the REPL, diff two plans in code review, and enforce the result in CI.
+grafir is a GraphQL engine for JVM Clojure that compiles each query or mutation into an **EDN execution plan** before calling a resolver. You can inspect that plan in the REPL, diff two plans in code review, and enforce the result in CI.
 
 [Open the online Playground](https://deva.conao3.com/grafir/playground) to compare eight recorded runs in your browser, or start the [local Playground](docs/playground.md) with `make playground` to edit queries against a live schema.
 
-[Try it offline](#try-it-offline) | [Installation](#installation) | [Run a query](#run-a-query) | [Mastering Grafir](https://deva.conao3.com/grafir/)
+[Try it offline](#try-it-offline) | [Installation](#installation) | [Run a query](#run-a-query) | [Mastering grafir](https://deva.conao3.com/grafir/)
 
 ## Try it offline
 
@@ -37,7 +37,7 @@ The demo plans `{ users(limit: 50) { id score } }` against two versions of the s
 | Before | `["users" :* "score"]` | `:resolve` | 50 | `["users"]` | 152 |
 | After | `["users" :* "score"]` | `:batch-resolve` | 50 | `["users"]` | 152 |
 
-In the first plan, Grafir can call the resolver once per user. In the second, Grafir groups distinct parents into a single batch call so the loader can fetch scores in one round trip. **The cost bound stays at 152** because it bounds response nodes rather than database queries.
+In the first plan, grafir can call the resolver once per user. In the second, grafir groups distinct parents into a single batch call so the loader can fetch scores in one round trip. **The cost bound stays at 152** because it bounds response nodes rather than database queries.
 
 Both plans report `:null-at ["users"]` because `score: Int!` and the elements of `users: [User!]` are Non-Null, so one missing score nulls the entire list.
 
@@ -51,7 +51,7 @@ Add [`io.github.conao3/grafir`](https://clojars.org/io.github.conao3/grafir) to 
 
 For batched PostgreSQL reads with per-parent limits, row filters, and column masks, add [`io.github.conao3/grafir-pg`](https://clojars.org/io.github.conao3/grafir-pg) at the same version.
 
-Plan review, execution analysis, and generic output types require Grafir 0.3.0 or later. Start `clojure -M` at the repository root to use the local source modules, including APIs added after 0.3.0.
+Plan review, execution analysis, and generic output types require grafir 0.3.0 or later. Start `clojure -M` at the repository root to use the local source modules, including APIs added after 0.3.0.
 
 ## Run a query
 
@@ -116,7 +116,7 @@ You can also run the [Clantic and cljsound integration example](examples/contrac
 
 ### Guides
 
-- [Mastering Grafir](https://deva.conao3.com/grafir/): full guide to planning, batching, authorization, mutations, PostgreSQL, HTTP, Apollo Client, and verification.
+- [Mastering grafir](https://deva.conao3.com/grafir/): full guide to planning, batching, authorization, mutations, PostgreSQL, HTTP, Apollo Client, and verification.
 - [Plan review](docs/plan-review.md): compare two plans with `plan-diff` and guard batching and nullability in CI.
 - [Operation review and budgets](docs/operation-review.md): check registered trusted operations against a candidate schema and enforce execution budgets.
 - [Execution analysis and OpenTelemetry](docs/analyze.md): join planned steps to live calls, batch sizes, PostgreSQL statement counts, and trace spans.
@@ -128,11 +128,11 @@ You can also run the [Clantic and cljsound integration example](examples/contrac
 - [Architecture](docs/architecture.md): repository layout, verified kernel boundary, schema frontends, adapter protocols, HTTP handler, and PostgreSQL compiler.
 - [Batching equivalence](docs/optimization.md): Lean 4 model of read batching and the contract a loader must satisfy.
 - [PostgreSQL batch reads](docs/postgres-optimization.md): shared cursor projections and batched connection assembly.
-- [Performance](docs/performance.md): paired cloud benchmarks comparing Grafir revisions and Lacinia.
+- [Performance](docs/performance.md): paired cloud benchmarks comparing grafir revisions and Lacinia.
 
 ## Scope and verification
 
-Grafir supports GraphQL queries and mutations. Subscriptions, federation, `@defer`, and `@stream` remain outside its scope.
+grafir supports GraphQL queries and mutations. Subscriptions, federation, `@defer`, and `@stream` remain outside its scope.
 
 [Lean 4 proofs](lean/) verify cycle detection, the static response-node bound when lists honor their limits, batching response equivalence, and response shaping (including Non-Null bubbling, internal field pruning, and non-interference for masked or denied fields). Parsing, authorization evaluation, Clojure-to-kernel conversion, code generation, and SQL execution sit outside the [proof boundary](docs/architecture.md#trusted-computing-base-tcb-and-proof-assumptions). The generated Clojure code ships in the repository, so runtime deployments need no Lean toolchain.
 
@@ -148,4 +148,4 @@ make check       # Fast checks plus the GraphQL oracle, PostgreSQL, examples, an
 make audit       # Mutation audit for the Lean kernel
 ```
 
-Grafir is available under the [Apache License 2.0](LICENSE).
+grafir is available under the [Apache License 2.0](LICENSE).
