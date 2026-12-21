@@ -1,4 +1,4 @@
-import Assay
+import Leanassay
 import Grafir.Batching
 
 open Plausible Grafir.Batching

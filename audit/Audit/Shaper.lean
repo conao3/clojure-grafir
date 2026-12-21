@@ -1,4 +1,4 @@
-import Assay
+import Leanassay
 import Grafir.Shaper
 
 open Plausible Grafir.Shaper
@@ -59,7 +59,7 @@ instance (priority := high) : SampleableExt (Array AuthDecision) :=
 
 instance (priority := high) : Arbitrary String := ⟨Gen.elements ["a", "b", ""] (by decide)⟩
 
--- Assay shares one deadline across all laws for a mutant. Check the laws over the
+-- leanassay shares one deadline across all laws for a mutant. Check the laws over the
 -- whole result before laws whose premises require many draws.
 set_option assay.maxSize 6 in
 #assay Grafir.Shaper.shape Grafir.Shaper.nullTable Grafir.Shaper.fillNull Grafir.Shaper.nullStep
