@@ -2,4 +2,4 @@
  :deps {io.github.conao3/grafir {:local/root "../../modules/grafir"}
         io.github.conao3/clantic
         {:git/url "https://github.com/conao3/clojure-clantic.git"
-         :git/sha "88c4a52cc754b91325e4476040f93c5f2fd2648b"}}}
+         :git/sha "c8705a4b6f00665f56ed0ed686e895da4657eb2e"}}}
