@@ -2,9 +2,9 @@
 
 Two schema revisions can return identical JSON while one replaces a single batch query with one lookup per user. Response-only tests pass in both cases. Use `grafir.core/plan-diff` to surface structural regressions between revisions, and use `grafir.core/plan-report` to pin the batching, cost, and nullability behavior you want to keep.
 
-This guide covers single-operation review (available in Grafir 0.3.0 and later). To audit a full trusted-document store or enforce admission budgets, see [operation review and budgets](operation-review.md). For live call counts and timing, see [execution analysis](analyze.md).
+This guide covers single-operation review (available in grafir 0.3.0 and later). To audit a full trusted-document store or enforce admission budgets, see [operation review and budgets](operation-review.md). For live call counts and timing, see [execution analysis](analyze.md).
 
-Run the Clojure blocks below in order in a REPL started with `clojure -M` at the repository root or against Grafir 0.3.0+.
+Run the Clojure blocks below in order in a REPL started with `clojure -M` at the repository root or against grafir 0.3.0+.
 
 ## Hold the request constant
 
@@ -65,7 +65,7 @@ Swap the two arguments to simulate a pull request that replaces `:batch-resolve`
 [["users" :* "score"]]
 ```
 
-Grafir sets `:batching-regression? true` whenever a matched field drops from a batched step to an unbatched scheduled step. A brand-new field can introduce a per-parent resolver without matching a prior batch step, so review `:added` and `:removed` alongside `:changed`, in particular when a query renames an alias.
+grafir sets `:batching-regression? true` whenever a matched field drops from a batched step to an unbatched scheduled step. A brand-new field can introduce a per-parent resolver without matching a prior batch step, so review `:added` and `:removed` alongside `:changed`, in particular when a query renames an alias.
 
 ## Pin the decision in a test
 

@@ -256,7 +256,7 @@
                                  (handle [_ exchange] (serve! hosts files exchange))))
     (.setExecutor server executor)
     (.start server)
-    (println (str "Grafir Playground at http://127.0.0.1:" port))))
+    (println (str "grafir Playground at http://127.0.0.1:" port))))
 
 
 (let [[port & rest-args] *command-line-args*

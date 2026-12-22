@@ -1,6 +1,6 @@
-# Grafir Requirements
+# grafir Requirements
 
-This document defines the ideal functional and quality requirements of Grafir from the user's perspective, grouped by package. Each requirement carries an unordered 5-character lowercase alphanumeric ID (`REQ-xxxxx`). Internal data structures and verification tooling are delegated to the codebase and `docs/architecture.md`.
+This document defines the ideal functional and quality requirements of grafir from the user's perspective, grouped by package. Each requirement carries an unordered 5-character lowercase alphanumeric ID (`REQ-xxxxx`). Internal data structures and verification tooling are delegated to the codebase and `docs/architecture.md`.
 
 ## `grafir`
 

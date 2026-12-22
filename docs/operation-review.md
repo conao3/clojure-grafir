@@ -72,9 +72,9 @@ Pass `:budget` to `explain`, `execute`, `analyze`, `wrap-plan`, or `ring-handler
            (:violations (g/budget-report run {:external-requests 1} 3))))
 ```
 
-In an HTTP batch request, Grafir sums `:response-nodes` and `:step-calls` across all operations in the batch and checks the maximum `:depth`.
+In an HTTP batch request, grafir sums `:response-nodes` and `:step-calls` across all operations in the batch and checks the maximum `:depth`.
 
-- **`:response-nodes`** checks Grafir's static cost bound, including injected helper nodes.
+- **`:response-nodes`** checks grafir's static cost bound, including injected helper nodes.
 - **`:step-calls`** counts scheduled step invocations, including adapters. An unbatched step can run once per parent position, while a batch step on a concrete parent type runs at most once per level. Abstract parents can split by concrete runtime type, so the planner reserves one call per parent position. This estimate sits outside the Lean cost proof and ignores fields with no scheduled step.
 - **Observed budgets** (`budget-report` on an `analyze` map) count completed step events and adapter-reported data statements. A failed or cancelled operation can produce incomplete counts, so assert response success alongside the budget. Pass a third argument to check external request counts collected by your own client; omitting a required counter fails the check.
 

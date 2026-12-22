@@ -1,10 +1,10 @@
-# Measuring Grafir execution
+# Measuring grafir execution
 
 ## Development checkout compared with 0.3.0
 
 On a Claude Code on the web VM, the batched 100-row query took **2.86 ms at p50** on [5a6823b](https://github.com/conao3/clojure-grafir/tree/5a6823b357d9f28e6d77949a9c8ed7e5a35f28ab), down from **3.04 ms** on [0.3.0](https://github.com/conao3/clojure-grafir/tree/004097f8c51371cfbb0b156e4802bd42575a4404). Both preplanned and end-to-end 100-row p50 latency dropped across all three pairs, whereas one-row end-to-end p50 rose in two pairs. On a separate per-player resolver workload, Lacinia stayed faster at 100 rows.
 
-Each cell lists the reference followed by Grafir `5a6823b` in microseconds, taking the median of three JVM launches per percentile. Negative deltas indicate lower latency. The [36 observations](performance-5a6823b.csv) include individual launch numbers for each comparison.
+Each cell lists the reference followed by grafir `5a6823b` in microseconds, taking the median of three JVM launches per percentile. Negative deltas indicate lower latency. The [36 observations](performance-5a6823b.csv) include individual launch numbers for each comparison.
 
 | Reference | Path | Rows | p50 (µs) | p95 (µs) | p99 (µs) | p50 change |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -15,7 +15,7 @@ Each cell lists the reference followed by Grafir `5a6823b` in microseconds, taki
 | 0.3.0 | end-to-end | 1 | 424.5 → 431.5 | 675.5 → 667.6 | 926.3 → 820.6 | +1.6% |
 | 0.3.0 | end-to-end | 100 | 3,039.3 → 2,857.4 | 5,625.0 → 3,537.7 | 6,687.3 → 4,903.5 | -6.0% |
 
-Keep the two experiments separate: the engine comparison runs a rank resolver per player, while the Grafir revision comparison runs one batch loader. Run-to-run variance remains visible on a single cloud VM with three launches. The first `0.3.0` JVM measured 4,746.5 µs for 100 rows end-to-end at p50, compared with 3,039.3 µs and 2,993.5 µs in later runs. In the first preplanned pair, the newer revision's 100-row p99 rose from 6,277.0 µs to 7,840.0 µs.
+Keep the two experiments separate: the engine comparison runs a rank resolver per player, while the grafir revision comparison runs one batch loader. Run-to-run variance remains visible on a single cloud VM with three launches. The first `0.3.0` JVM measured 4,746.5 µs for 100 rows end-to-end at p50, compared with 3,039.3 µs and 2,993.5 µs in later runs. In the first preplanned pair, the newer revision's 100-row p99 rose from 6,277.0 µs to 7,840.0 µs.
 
 The `5a6823b` optimization targets the [conversion into and out of the generated shaper](architecture.md#shaper-conversion-on-the-jvm). In an exploratory JFR profile of the older per-player workload (100 rows, Clojure 1.12.4, Temurin 25, 1,000 warm-ups, 4,500 measured calls), `kernel/shape-result` appeared in 70.9% of 1,307 execution samples, with about 31% of samples inside the generic conversion around the Lean function. JFR profiles point toward hotspots, though they do not isolate causal deltas between revisions.
 
@@ -25,26 +25,26 @@ All nine JVMs ran one after another on 2026-12-12 from 19:42:35 to 19:45:11 UTC 
 
 ## Release 0.3.0 measurements
 
-On a Claude Code on the web VM, Grafir 0.3.0 posted shorter median latency than Lacinia 1.3.0 on a one-row query and longer median latency on 100 rows across all three launches. The [36 observations](performance-0.3.0.csv) record p50, p95, and p99 in microseconds for each case and launch.
+On a Claude Code on the web VM, grafir 0.3.0 posted shorter median latency than Lacinia 1.3.0 on a one-row query and longer median latency on 100 rows across all three launches. The [36 observations](performance-0.3.0.csv) record p50, p95, and p99 in microseconds for each case and launch.
 
-### Grafir and Lacinia on the same query
+### grafir and Lacinia on the same query
 
-The [comparison driver](../bench/compare.clj) compiles each schema once, feeds both engines the same GraphQL text, in-memory rows, map-backed fields, and per-parent rank resolver, and alternates which engine runs first in each pair. Each measurement covers parsing, validation, planning (for Grafir), resolution, and response shaping.
+The [comparison driver](../bench/compare.clj) compiles each schema once, feeds both engines the same GraphQL text, in-memory rows, map-backed fields, and per-parent rank resolver, and alternates which engine runs first in each pair. Each measurement covers parsing, validation, planning (for grafir), resolution, and response shaping.
 
-The median p50 across three launches was **579.0 µs for Grafir and 616.8 µs for Lacinia** at one row, and **3,514.5 µs for Grafir and 1,385.4 µs for Lacinia** at 100 rows. These numbers isolate in-memory execution overhead without database calls, network I/O, JSON encoding, or HTTP handling.
+The median p50 across three launches was **579.0 µs for grafir and 616.8 µs for Lacinia** at one row, and **3,514.5 µs for grafir and 1,385.4 µs for Lacinia** at 100 rows. These numbers isolate in-memory execution overhead without database calls, network I/O, JSON encoding, or HTTP handling.
 
-Each speed ratio divides Lacinia's median latency at that percentile by Grafir 0.3.0's. **Higher is better** for Grafir, `1.00` denotes parity, and each bar block represents about `0.10`.
+Each speed ratio divides Lacinia's median latency at that percentile by grafir 0.3.0's. **Higher is better** for grafir, `1.00` denotes parity, and each bar block represents about `0.10`.
 
 | Rows | p50 speed | p95 speed | p99 speed | p50 speed vs Lacinia |
 |---:|---:|---:|---:|:---|
 | 1 | 1.07 | 1.23 | 2.59 | `███████████` |
 | 100 | 0.39 | 0.33 | 0.46 | `████` |
 
-### Two Grafir revisions with batched reads
+### Two grafir revisions with batched reads
 
 The [execution driver](../bench/execute.clj) switches to a single batch loader for ranks, making it a distinct experiment from the engine comparison. **Preplanned** hands an existing plan to `execute` with the same context, while **End-to-end** starts from GraphQL text. Both paths invoke resolvers and run the generated Lean kernel.
 
-Against baseline [162d7f4](https://github.com/conao3/clojure-grafir/commit/162d7f426da17e8db8bff9937277f50944f5aa75), end-to-end 100-row p50 dropped from 3,061.7 µs to 2,508.4 µs (-18.1%). Preplanned 100-row numbers varied between launches: in the second pair, Grafir 0.3.0 measured 3,301.9 µs at p50 against 3,017.7 µs for the baseline.
+Against baseline [162d7f4](https://github.com/conao3/clojure-grafir/commit/162d7f426da17e8db8bff9937277f50944f5aa75), end-to-end 100-row p50 dropped from 3,061.7 µs to 2,508.4 µs (-18.1%). Preplanned 100-row numbers varied between launches: in the second pair, grafir 0.3.0 measured 3,301.9 µs at p50 against 3,017.7 µs for the baseline.
 
 | Path | Rows | p50 speed | p95 speed | p99 speed | p50 speed vs 162d7f4 |
 |---|---:|---:|---:|---:|:---|
@@ -56,7 +56,7 @@ Against baseline [162d7f4](https://github.com/conao3/clojure-grafir/commit/162d7
 ### Environment and method
 
 - **Host:** One Claude Code on the web Linux x86-64 VM on 2026-12-12 UTC (four logical CPUs, Intel Xeon 2.30 GHz, 15 GiB RAM, no swap; 1/5/15-minute load averages moved from 0.16/0.04/0.01 before the runs to 1.76/0.80/0.30 after).
-- **Runtime:** [Grafir v0.3.0](https://github.com/conao3/clojure-grafir/tree/004097f8c51371cfbb0b156e4802bd42575a4404), Temurin 25.0.5.1+2, Clojure CLI 1.12.8.1686, Clojure 1.12.8, fixed 512 MiB heap, dependencies preloaded, all nine JVMs executed one after another with no concurrent builds.
+- **Runtime:** [grafir v0.3.0](https://github.com/conao3/clojure-grafir/tree/004097f8c51371cfbb0b156e4802bd42575a4404), Temurin 25.0.5.1+2, Clojure CLI 1.12.8.1686, Clojure 1.12.8, fixed 512 MiB heap, dependencies preloaded, all nine JVMs executed one after another with no concurrent builds.
 - **Measurement:** Each driver verifies full response equality before timing. A single thread runs 500 warm-ups and 1,000 timed calls per case and engine using `System/nanoTime` and nearest-rank percentiles. Summaries take the median of each percentile across three JVMs before computing ratios. The CSV labels `0.3.0` as `grafir` in both experiments.
 - **Classpath isolation:** The revision comparison uses the release driver and dependencies with the selected revision's source directory first on the classpath. The release directory stays later on the baseline classpath without colliding with baseline namespaces.
 

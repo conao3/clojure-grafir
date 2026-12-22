@@ -1004,7 +1004,7 @@ for (const tc of testCases) {
   jsResults.set(tc.id, plain);
 }
 
-// 2. Run all cases against Grafir via clojure -M:oracle -m runner
+// 2. Run all cases against grafir via clojure -M:oracle -m runner
 const payload = JSON.stringify({
   cases: testCases.map(({ id, query, variables, operationName }) => ({
     id,
@@ -1022,7 +1022,7 @@ const proc = spawnSync('clojure', ['-M:oracle', '-m', 'runner'], {
 });
 
 if (proc.status !== 0) {
-  console.error('Grafir runner failed with exit code:', proc.status);
+  console.error('grafir runner failed with exit code:', proc.status);
   console.error('STDOUT:', proc.stdout);
   console.error('STDERR:', proc.stderr);
   process.exit(1);
@@ -1032,7 +1032,7 @@ let grafirParsed;
 try {
   grafirParsed = JSON.parse(proc.stdout.trim());
 } catch (err) {
-  console.error('Failed to parse Grafir runner JSON output:', err.message);
+  console.error('Failed to parse grafir runner JSON output:', err.message);
   console.error('RAW STDOUT:', proc.stdout);
   console.error('RAW STDERR:', proc.stderr);
   process.exit(1);
@@ -1076,7 +1076,7 @@ for (const tc of testCases) {
       reason = 'Unexpected non-null data in graphql-js for invalid query';
     } else if (grRes.data !== undefined && grRes.data !== null) {
       ok = false;
-      reason = 'Unexpected non-null data in Grafir for invalid query';
+      reason = 'Unexpected non-null data in grafir for invalid query';
     }
   } else if (tc.kind === 'exec') {
     const jsPaths = extractErrorPaths(jsRes);

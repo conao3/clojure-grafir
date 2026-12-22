@@ -1,5 +1,5 @@
 (ns runner
-  "Grafir differential test oracle runner.
+  "grafir differential test oracle runner.
    Reads JSON test cases on stdin ({:cases [{:id :query :variables :operationName}]}),
    executes each case against a shared rich schema using grafir.core/execute,
    and writes JSON results to stdout."

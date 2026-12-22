@@ -1,4 +1,4 @@
-# Grafir Architecture
+# grafir Architecture
 
 This document covers the internal architecture of `conao3/clojure-grafir`, implementing [CHARTER.md](../CHARTER.md) and [REQUIREMENTS.md](../REQUIREMENTS.md).
 
@@ -277,7 +277,7 @@ When `:introspection?` is `false`, selecting `__schema` or `__type` on the query
 7. **Kernel shaping**: All raw result trees run through `grafir.kernel/shape-result`. The bridge freezes request-local buffers into vectors before invoking generated code.
 8. **Execution cost cap**: `:max-cost` applies to precompiled plans as well, including plans rebound to a new context, before any resolver or adapter executes.
 9. **Source locations**: Set `:error-locations? true` on `execute`, `analyze`, or `ring-handler` to attach source line and column to execution errors. Locations come from the field selections that survived directive evaluation and apply to the runtime object type. A merged field can report more than one location; an error at a list index points to the enclosing field and retains the index in its response path. Request errors remain independent of the option. Invalid variable values point to the variable declaration and retain any nested input path in `extensions.argumentPath`.
-10. **Level reuse**: Within a read level, instances sharing a selection and concrete type reuse field definitions and batch keys while still evaluating record authorization per instance. See [Measuring Grafir execution](performance.md).
+10. **Level reuse**: Within a read level, instances sharing a selection and concrete type reuse field definitions and batch keys while still evaluating record authorization per instance. See [Measuring grafir execution](performance.md).
 
 ## HTTP (`grafir.http`)
 
@@ -384,5 +384,5 @@ JDBC rows decode into typed JVM values (`UUID`, `Instant`, `LocalDate`, `BigDeci
 
 - **Consistent reads**: Setting `:pg/consistent-read? true` (on the adapter or per request via `:adapter-ctx`, which wins) wraps any read operation with two or more `:pg` steps in a single `REPEATABLE READ READ ONLY` transaction via `OperationAdapter`, unless the request supplies `:pg/tx`. `grafir.pg.core/with-consistent-read` opens this snapshot on demand.
 - **Mutation handoff**: A Clojure mutation resolver can pass its open transaction to post-mutation selection sets through `:grafir/ctx-updates {:pg/tx tx}`.
-- **Statement timeouts**: Each step enforces the remaining `:timeout-ms` budget via both JDBC timeouts and PostgreSQL `SET LOCAL statement_timeout`. Inside Grafir's snapshot transaction, `SET LOCAL` runs once; inside a caller's transaction, Grafir saves and restores the prior transaction-local value around each statement; against a plain datasource, each statement runs in a short transaction so pooled connections stay clean.
+- **Statement timeouts**: Each step enforces the remaining `:timeout-ms` budget via both JDBC timeouts and PostgreSQL `SET LOCAL statement_timeout`. Inside grafir's snapshot transaction, `SET LOCAL` runs once; inside a caller's transaction, grafir saves and restores the prior transaction-local value around each statement; against a plain datasource, each statement runs in a short transaction so pooled connections stay clean.
 - **SQL safety and error masking**: The adapter validates all SQL identifiers against strict rules. `SQLException` becomes `ex-info` `"Database query failed"` with `{:grafir/error :db-error :grafir/error-kind :database :sql-state ...}` and the original cause attached, letting `:on-error` inspect the failure while clients receive only `"Internal server error"`.

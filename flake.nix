@@ -1,5 +1,5 @@
 {
-  description = "Grafir: inspectable Plan-IR GraphQL engine for JVM Clojure with a Lean 4 verified kernel";
+  description = "grafir: inspectable Plan-IR GraphQL engine for JVM Clojure with a Lean 4 verified kernel";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";

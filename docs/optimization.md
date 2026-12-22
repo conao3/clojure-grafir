@@ -1,18 +1,18 @@
 # Read batching and response equivalence
 
-At each breadth-first level, Grafir reuses prepared field definitions for matching selection objects and concrete types, then evaluates per-record authorization before scheduling reads. The executor groups allowed field occurrences by step ID, concrete type, declared parent type, field name, normalized arguments, and meta-field marker. Each group returns outcomes keyed by instance ID, and the executor rebuilds raw nodes in the original selection and instance order so each occurrence keeps its own response path ([executor source](../modules/grafir/src/grafir/exec.clj)).
+At each breadth-first level, grafir reuses prepared field definitions for matching selection objects and concrete types, then evaluates per-record authorization before scheduling reads. The executor groups allowed field occurrences by step ID, concrete type, declared parent type, field name, normalized arguments, and meta-field marker. Each group returns outcomes keyed by instance ID, and the executor rebuilds raw nodes in the original selection and instance order so each occurrence keeps its own response path ([executor source](../modules/grafir/src/grafir/exec.clj)).
 
 ## Clojure batch loaders
 
-For a `:batch-resolve` group, Grafir passes the request context, normalized arguments, and a vector of distinct parent values in first-seen order. The parent value itself serves as the lookup key:
+For a `:batch-resolve` group, grafir passes the request context, normalized arguments, and a vector of distinct parent values in first-seen order. The parent value itself serves as the lookup key:
 
 - A **map** reply resolves each parent value by key lookup (absent keys and `nil` values both yield `nil`).
 - A **`nil`** reply yields `nil` for all occurrences in the group.
 - A **sequential** reply must contain one entry per distinct parent in the same order.
 
-Grafir maps each outcome back to all original positions and checks list limits against each occurrence's path. For parents `[A B A C B]`, the loader receives `[A B C]`, and a positional reply `[x nil z]` produces `[x nil x z nil]` at the original positions ([executor source](../modules/grafir/src/grafir/exec.clj)).
+grafir maps each outcome back to all original positions and checks list limits against each occurrence's path. For parents `[A B A C B]`, the loader receives `[A B C]`, and a positional reply `[x nil z]` produces `[x nil x z nil]` at the original positions ([executor source](../modules/grafir/src/grafir/exec.clj)).
 
-In Lean 4, `Grafir.Batching.resolveBatch_eq` proves that the ordered list of batch outcomes equals resolving each occurrence one by one under a pure reference function for one fixed group and request context. Applying this theorem to Grafir assumes lawful key equality matching the executor's deduplication and lookup, and at most one binding per key in keyed replies.
+In Lean 4, `Grafir.Batching.resolveBatch_eq` proves that the ordered list of batch outcomes equals resolving each occurrence one by one under a pure reference function for one fixed group and request context. Applying this theorem to grafir assumes lawful key equality matching the executor's deduplication and lookup, and at most one binding per key in keyed replies.
 
 - **The `Agrees` loader contract** requires the loader to return the reference outcome for each requested key. For keyed replies, an omitted key and a `nil` entry both count as a successful missing value; for positional replies, entries must align with the deduplicated keys in first-seen order without reordering list values.
 - **Group-wide failures** match one-by-one resolution only when each requested key would produce the same failure before path attachment. In Clojure, a loader exception or wrong-length reply fails the entire group and invokes the exception hook once; value-specific failures such as `LIST_LIMIT_EXCEEDED` run per occurrence after lookup ([Lean model](../lean/Grafir/Batching.lean), [executor source](../modules/grafir/src/grafir/exec.clj)).

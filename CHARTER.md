@@ -1,13 +1,13 @@
-# Grafir Project Charter
+# grafir Project Charter
 
-Grafir is an open-source GraphQL engine for JVM Clojure. It compiles GraphQL operations into inspectable EDN execution plans before performing any I/O and enforces authorization, batching, and response shaping predictably.
+grafir is an open-source GraphQL engine for JVM Clojure. It compiles GraphQL operations into inspectable EDN execution plans before performing any I/O and enforces authorization, batching, and response shaping predictably.
 
 ## Purpose
 
 Make GraphQL authorization, query planning, and N+1 prevention inspectable as plain Clojure data before a query touches a database.
 
 - Developers inspect an operation's authorization predicates, execution steps, parameterized queries, and static cost bound as plain EDN in millisecond unit tests and pull-request diffs.
-- Teams adopt Grafir incrementally from existing Clojure schema definitions or standard GraphQL SDL without rewriting working business logic.
+- Teams adopt grafir incrementally from existing Clojure schema definitions or standard GraphQL SDL without rewriting working business logic.
 - Core security, bounded traversal, cost-bound, and response-shaping guarantees are rigorously verified while runtime users depend only on standard JVM Clojure libraries.
 
 ## Principles

@@ -2,7 +2,7 @@
 
 Use `grafir.core/analyze` when you need live call counts, batch sizes, step durations, or SQL statement counts for one execution. **Because `analyze` runs the operation once, it also executes mutations.** For offline checks with no I/O, use [plan review](plan-review.md).
 
-In this example, three returned user rows contain only two distinct parents (`"ada"` appears twice). The batch loader sees Ada once, and Grafir restores both positions in the response.
+In this example, three returned user rows contain only two distinct parents (`"ada"` appears twice). The batch loader sees Ada once, and grafir restores both positions in the response.
 
 ```clojure
 (require '[grafir.core :as g])
@@ -27,7 +27,7 @@ In this example, three returned user rows contain only two distinct parents (`"a
 (assert (= [42 37 42] (mapv :score (get-in run [:response :data :leaders]))))
 ```
 
-`analyze` accepts the same arguments and options as `execute`. Its `:report` reflects the plan that Grafir authorized and executed, including any replan triggered by a different context. When planning fails, `analyze` returns the GraphQL error response with a `nil` report and an empty `:steps` vector. Plain map lookups have no step of their own, and unreached steps stay in plan order with zero calls.
+`analyze` accepts the same arguments and options as `execute`. Its `:report` reflects the plan that grafir authorized and executed, including any replan triggered by a different context. When planning fails, `analyze` returns the GraphQL error response with a `nil` report and an empty `:steps` vector. Plain map lookups have no step of their own, and unreached steps stay in plan order with zero calls.
 
 | Metric | Meaning |
 | --- | --- |
@@ -49,7 +49,7 @@ Add `io.opentelemetry/opentelemetry-api` to your application classpath to use th
 ;; Start a child span of the current request span using your Tracer.
 (otel/execute tracer schema "{ users { score } }")
 
-;; Or attach Grafir events to a span you already manage.
+;; Or attach grafir events to a span you already manage.
 (g/analyze schema "{ users { score } }" {:on-event otel/on-event})
 ```
 
