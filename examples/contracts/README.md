@@ -8,7 +8,7 @@ An upstream scoreboard sends a player's score as the string `"41"` alongside a p
 
 ## Run the contract
 
-From the Grafir repository root with Git, JDK 25, and the Clojure CLI installed, run `make check-contracts`. The example pins [Clantic](https://github.com/conao3/clojure-clantic/commit/8888d53a355ab307cb7e3221f53bcba66c0ecf15) while loading Grafir from the local checkout; neither library needs a production dependency on the other. The suite tests valid, missing, out-of-range, and malformed scores, checks the printed SDL, and verifies that selecting `contact` fails validation.
+From the Grafir repository root with Git, JDK 25, and the Clojure CLI installed, run `make check-contracts`. The example pins [Clantic](https://github.com/conao3/clojure-clantic/commit/c8705a4b6f00665f56ed0ed686e895da4657eb2e) while loading Grafir from the local checkout; neither library needs a production dependency on the other. The suite tests valid, missing, out-of-range, and malformed scores, checks the printed SDL, and verifies that selecting `contact` fails validation.
 
 ```edn
 {:data {:player {:__typename "Player" :name "Ada" :score 41 :nickname nil}}}

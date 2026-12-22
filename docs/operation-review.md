@@ -1,6 +1,6 @@
 # Check registered operations and budgets before deployment
 
-These APIs live on the `master` development checkout (after Grafir 0.3.0).
+These APIs are available in grafir 0.3.1 and later.
 
 Suppose a client handles `Player` and `OverLimit` from `award`, and the next server release adds `RoundClosed` to `:errors`. The old mutation continues to validate, and the generated union name stays `AwardResult`, so ordinary schema validation misses the impact on deployed clients.
 

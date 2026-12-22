@@ -41,7 +41,7 @@ Uninstrumented I/O inside custom resolvers does not appear in `:statements`, and
 
 ## OpenTelemetry
 
-Add `io.opentelemetry/opentelemetry-api` to your application classpath to use the optional `grafir.otel` namespace with your configured tracer provider (verified against SDK 1.63.0). Run `make test-otel` to execute the [in-memory SDK example](../scripts/check-otel.clj).
+Add `io.opentelemetry/opentelemetry-api` to your application classpath to use the optional `grafir.otel` namespace with your configured tracer provider (verified against SDK 1.69.1). Run `make test-otel` to execute the [in-memory SDK example](../scripts/check-otel.clj).
 
 ```clj
 (require '[grafir.otel :as otel])

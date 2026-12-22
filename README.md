@@ -51,7 +51,7 @@ Add [`io.github.conao3/grafir`](https://clojars.org/io.github.conao3/grafir) to 
 
 For batched PostgreSQL reads with per-parent limits, row filters, and column masks, add [`io.github.conao3/grafir-pg`](https://clojars.org/io.github.conao3/grafir-pg) at the same version.
 
-Plan review, execution analysis, and generic output types require grafir 0.3.0 or later. Start `clojure -M` at the repository root to use the local source modules, including APIs added after 0.3.0.
+Plan review, execution analysis, and generic output types require grafir 0.3.0 or later; operation review, execution budgets, and error source locations require 0.3.1 or later.
 
 ## Run a query
 
@@ -108,7 +108,7 @@ paths retain response aliases and list indices.
 
 ## Check changes before shipping
 
-From the development checkout, [review registered operations](docs/operation-review.md) against a candidate schema before deployment. When a mutation adds a new business error variant, existing client operations still validate, yet old fragments fail to select payload fields for that variant. `review-operations` flags those unselected variants alongside plan diffs and `:budget` violations for step calls, response nodes, and depth.
+With grafir 0.3.1 or later, [review registered operations](docs/operation-review.md) against a candidate schema before deployment. When a mutation adds a new business error variant, existing client operations still validate, yet old fragments fail to select payload fields for that variant. `review-operations` flags those unselected variants alongside plan diffs and `:budget` violations for step calls, response nodes, and depth.
 
 You can also run the [Clantic and cljsound integration example](examples/contracts/README.md) with `make check-contracts` to share one player model across runtime decoding, GraphQL schema exposure, and static type checking.
 

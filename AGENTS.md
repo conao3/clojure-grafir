@@ -36,7 +36,11 @@ The batching model is audited in Lean. Its runtime correspondence and loader con
 
 - `nix develop`: development shell with JDK 25, Clojure, `clj-kondo`, `cljstyle`, Lean 4, `leanfran`, `leankeel`, PostgreSQL, and Node.js.
 - `make check-fast`: `nix fmt -- --ci`, `lake -d lean build --wfail`, `leankeel` proof-hygiene checks for `lean/` using `lean/leankeel.toml`, `make check-generated`, `clj-kondo`, `cljstyle check`, and `kaocha` unit + `test.check` suites for `grafir` and `grafir-pg` (unit).
-- `make check` runs `make check-fast`, `make test-oracle`, `make test-pg`, `make check-examples`, and `make test-otel`. CI runs this target with `nix develop -c make check`.
+- `make check` runs `make check-fast`, `make test-oracle`, `make test-pg`, `make check-examples`, and `make test-otel`. CI runs `nix develop -c make check` and `nix develop -c make check-contracts`.
+- `make check-contracts`: runs the Clantic integration contract suite in `examples/contracts/`.
+- `make check-cljsound`: runs optional static type checks with `cljsound` against `examples/contracts/`.
+- `make playground`: starts the local loopback Playground server (`playground/server.clj`).
+- `make jar`: builds library JARs for `grafir` and `grafir-pg` via `tools.build`.
 - `make generate`: rebuilds `lean/` and runs `leanfran generate`.
 - `make audit`: runs `lake -d audit build --wfail` (`leanassay` mutation audit).
 - `make test-pg`: runs PostgreSQL integration tests against an ephemeral local PostgreSQL instance.
