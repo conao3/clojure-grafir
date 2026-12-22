@@ -222,3 +222,66 @@
       (is (= {:compiled-column "name"}
              (:adapter-meta (schema/get-field compiled :User :name))))
       (is (= 3 (count @calls))))))
+
+
+(deftest interface-cycles-and-transitivity-test
+  (testing "rejects 2-step and 3-step interface inheritance cycles"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo #"cycle"
+          (schema/compile-schema
+            {:auth-mode :permissive
+             :types {:A {:kind :interface :interfaces [:B] :fields {:id {:type :ID}}}
+                     :B {:kind :interface :interfaces [:A] :fields {:id {:type :ID}}}
+                     :Query {:fields {:a {:type :A}}}}})))
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo #"cycle"
+          (schema/compile-schema
+            {:auth-mode :permissive
+             :types {:A {:kind :interface :interfaces [:B] :fields {:id {:type :ID}}}
+                     :B {:kind :interface :interfaces [:C] :fields {:id {:type :ID}}}
+                     :C {:kind :interface :interfaces [:A] :fields {:id {:type :ID}}}
+                     :Query {:fields {:a {:type :A}}}}}))))
+
+  (testing "enforces transitive interface declarations on implementing objects and interfaces"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo #"transitively"
+          (schema/compile-schema
+            {:auth-mode :permissive
+             :types {:Node {:kind :interface :fields {:id {:type [:non-null :ID]}}}
+                     :NamedNode {:kind :interface
+                                 :interfaces [:Node]
+                                 :fields {:id {:type [:non-null :ID]}
+                                          :name {:type [:non-null :String]}}}
+                     :Item {:kind :object
+                            :interfaces [:NamedNode]
+                            :fields {:id {:type [:non-null :ID]}
+                                     :name {:type [:non-null :String]}}}
+                     :Query {:fields {:item {:type :Item}}}}})))
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo #"transitively"
+          (schema/compile-schema
+            {:auth-mode :permissive
+             :types {:Node {:kind :interface :fields {:id {:type [:non-null :ID]}}}
+                     :NamedNode {:kind :interface
+                                 :interfaces [:Node]
+                                 :fields {:id {:type [:non-null :ID]}
+                                          :name {:type [:non-null :String]}}}
+                     :SubInterface {:kind :interface
+                                    :interfaces [:NamedNode]
+                                    :fields {:id {:type [:non-null :ID]}
+                                             :name {:type [:non-null :String]}
+                                             :tag {:type :String}}}
+                     :Query {:fields {:s {:type :SubInterface}}}}})))
+    (let [ok (schema/compile-schema
+               {:auth-mode :permissive
+                :types {:Node {:kind :interface :fields {:id {:type [:non-null :ID]}}}
+                        :NamedNode {:kind :interface
+                                    :interfaces [:Node]
+                                    :fields {:id {:type [:non-null :ID]}
+                                             :name {:type [:non-null :String]}}}
+                        :Item {:kind :object
+                               :interfaces [:Node :NamedNode]
+                               :fields {:id {:type [:non-null :ID]}
+                                        :name {:type [:non-null :String]}}}
+                        :Query {:fields {:item {:type :Item}}}}})]
+      (is (= [:Node :NamedNode] (:interfaces (schema/get-type ok :Item)))))))

@@ -362,3 +362,45 @@
       (is (some #(str/includes? (:message %) "Cannot query field 'doesNotExist' on type 'User'") errs))
       (is (some #(str/includes? (:message %) "Unknown argument 'unknownArg' on User.friends") errs))
       (is (some #(str/includes? (:message %) "Fields 'dup' conflict") errs)))))
+
+
+(deftest custom-scalar-literal-variables-and-fragment-def-directives-test
+  (let [s (schema/compile-schema
+            {:auth-mode :permissive
+             :scalars {:JSON {:parse-literal (fn [node]
+                                               (when (= :variable (:kind node))
+                                                 (throw (ex-info "unexpected raw variable" {})))
+                                               node)
+                              :parse-value identity
+                              :serialize identity}}
+             :directives {:fragMeta {:locations [:FRAGMENT_DEFINITION]
+                                     :args {:tag {:type [:non-null :String]}}}}
+             :types {:User {:kind :object
+                            :fields {:id {:type [:non-null :ID]}}}
+                     :Query {:fields {:log {:type :String
+                                            :args {:payload {:type :JSON}}}
+                                      :user {:type :User}}}}})]
+    (testing "FB-65: variables nested inside custom scalar literals are tracked for defined/unused rules"
+      (is (= []
+             (validate/validate-document
+               s (parser/parse-document
+                   "query Q($x: Int!, $y: [String]) { log(payload: {a: $x, nested: [$y]}) }"))))
+      (let [errs (validate/validate-document
+                   s (parser/parse-document
+                       "query Q($unused: Int) { log(payload: {a: $missing}) }"))]
+        (is (some #(str/includes? (:message %) "Variable '$missing' is not defined") errs))
+        (is (some #(str/includes? (:message %) "Variable '$unused' is never used") errs))))
+
+    (testing "FB-65: variables in FRAGMENT_DEFINITION directives are tracked per spreading operation"
+      (is (= []
+             (validate/validate-document
+               s (parser/parse-document
+                   "query Q($t: String!) { user { ...U } }\nfragment U on User @fragMeta(tag: $t) { id }"))))
+      (let [errs (validate/validate-document
+                   s (parser/parse-document
+                       "query Q { user { ...U } }\nfragment U on User @fragMeta(tag: $t) { id }"))]
+        (is (some #(str/includes? (:message %) "Variable '$t' is not defined") errs)))
+      (let [errs (validate/validate-document
+                   s (parser/parse-document
+                       "query Q($t: Int!) { user { ...U } }\nfragment U on User @fragMeta(tag: $t) { id }"))]
+        (is (some #(str/includes? (:message %) "Variable '$t' is not allowed in this position") errs))))))

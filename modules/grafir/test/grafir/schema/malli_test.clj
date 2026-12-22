@@ -236,3 +236,46 @@
     (is (nil? (schema/get-field compiled :U :token)))
     (is (nil? (schema/get-field compiled :U :optToken)))
     (is (nil? (schema/get-field compiled :U :refToken)))))
+
+
+(deftest malli-enum-collision-test
+  (testing "allows identical Malli-generated enums across fields or matching explicit enum"
+    (let [compiled (schema/compile-schema
+                     {:auth-mode :permissive
+                      :malli/registry {:domain/a [:map [:role [:enum {:gql/enum-name :SharedRole} :ADMIN :USER]]]
+                                       :domain/b [:map [:role [:enum {:gql/enum-name :SharedRole} :ADMIN :USER]]]}
+                      :types {:SharedRole {:kind :enum :values [:ADMIN :USER]}
+                              :A {:malli/ref :domain/a}
+                              :B {:malli/ref :domain/b}
+                              :Query {:fields {:a {:type :A} :b {:type :B}}}}})]
+      (is (= [:ADMIN :USER] (mapv :name (:values (schema/get-type compiled :SharedRole)))))))
+
+  (testing "rejects Malli-generated enum colliding with another generated enum, explicit enum, or non-enum type"
+    (doseq [bad-schema
+            [{:auth-mode :permissive
+              :malli/registry {:domain/a [:map
+                                          [:r1 [:enum {:gql/enum-name :SharedRole} :ADMIN]]
+                                          [:r2 [:enum {:gql/enum-name :SharedRole} :GUEST]]]}
+              :types {:A {:malli/ref :domain/a}
+                      :Query {:fields {:a {:type :A}}}}}
+             {:auth-mode :permissive
+              :malli/registry {:domain/a [:map [:role [:enum {:gql/enum-name :SharedRole} :ADMIN]]]
+                               :domain/b [:map [:role [:enum {:gql/enum-name :SharedRole} :GUEST]]]}
+              :types {:A {:malli/ref :domain/a}
+                      :B {:malli/ref :domain/b}
+                      :Query {:fields {:a {:type :A} :b {:type :B}}}}}
+             {:auth-mode :permissive
+              :malli/registry {:domain/u [:map [:status [:enum :ACTIVE :PENDING]]]}
+              :types {:UserStatus {:kind :enum :values [:ACTIVE :DELETED]}
+                      :User {:malli/ref :domain/u}
+                      :Query {:fields {:u {:type :User}}}}}
+             {:auth-mode :permissive
+              :malli/registry {:domain/u [:map [:status [:enum :ACTIVE]]]}
+              :types {:UserStatus {:kind :object :fields {:code {:type :String}}}
+                      :User {:malli/ref :domain/u}
+                      :Query {:fields {:u {:type :User}}}}}]]
+      (try
+        (schema/compile-schema bad-schema)
+        (is false "Expected :malli-type-collision error")
+        (catch clojure.lang.ExceptionInfo e
+          (is (= :malli-type-collision (:grafir/error (ex-data e)))))))))

@@ -164,3 +164,34 @@
       (is (coercion-error? #(coerce/coerce-variable-values test-schema var-defs {"id" nil})))
       (is (coercion-error? #(coerce/coerce-variable-values test-schema var-defs 123)))
       (is (coercion-error? #(coerce/coerce-variable-values test-schema var-defs [1]))))))
+
+
+(deftest variable-coercion-single-parse-value-test
+  (testing "FB-64: non-idempotent scalar :parse-value runs exactly once when coerced variable is substituted into AST literals"
+    (let [parse-calls (atom 0)
+          once-scalar {:parse-literal (fn [ast] {:wrapped (:value ast)})
+                       :parse-value (fn [v]
+                                      (swap! parse-calls inc)
+                                      (when-not (string? v)
+                                        (throw (IllegalArgumentException. "expected raw string, not already-parsed value")))
+                                      {:wrapped v})
+                       :serialize :wrapped}
+          s {:scalars {:Token once-scalar}
+             :types {:Holder {:kind :input-object
+                              :fields {:tok {:type [:non-null :Token]}}}}}
+          var-defs (:variable-definitions
+                     (first (:definitions
+                              (parser/parse-document "query Q($t: Token!, $ts: [Token!]!) { x }"))))
+          coerced-vars (coerce/coerce-variable-values s var-defs {"t" "abc" "ts" ["d1" "d2"]})]
+      (is (= 3 @parse-calls))
+      (is (= {:wrapped "abc"}
+             (coerce/coerce-literal s [:non-null :Token] (parser/parse-value "$t") coerced-vars)))
+      (is (= [{:wrapped "abc"}]
+             (coerce/coerce-literal s [:list [:non-null :Token]] (parser/parse-value "[$t]") coerced-vars)))
+      (is (= [{:wrapped "d1"} {:wrapped "d2"}]
+             (coerce/coerce-literal s [:non-null [:list [:non-null :Token]]] (parser/parse-value "$ts") coerced-vars)))
+      (is (= {:tok {:wrapped "abc"}}
+             (coerce/coerce-literal s :Holder (parser/parse-value "{tok: $t}") coerced-vars)))
+      (is (= 3 @parse-calls))
+      (is (coercion-error?
+            #(coerce/coerce-literal s [:list [:non-null :Token]] (parser/parse-value "$ts") {"ts" [nil]}))))))

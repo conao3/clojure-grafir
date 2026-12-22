@@ -590,6 +590,7 @@
 
 (defn- validate-interfaces!
   [types]
+  ;; Pass 1: Existence, kind, and direct self-reference checks
   (doseq [[type-name tdef] types
           :when (contains? #{:object :interface} (:kind tdef))
           iface-name (:interfaces tdef)]
@@ -608,57 +609,81 @@
         (throw (ex-info (str "Type " iface-name " implemented by " type-name " is not an :interface")
                         {:grafir/error :invalid-interface-impl
                          :type type-name
-                         :interface iface-name})))
-      (doseq [[fname iface-field] (:fields iface-def)]
-        (let [impl-field (get-in tdef [:fields fname])]
-          (when-not impl-field
+                         :interface iface-name})))))
+  ;; Pass 2: Multi-step interface inheritance cycles via Lean 4 kernel
+  (let [ifaces (vec (keep (fn [[k v]] (when (= :interface (:kind v)) k)) types))
+        idx-map (into {} (map-indexed (fn [i k] [k i])) ifaces)
+        adj (mapv (fn [iface-name]
+                    (vec (keep #(get idx-map %) (:interfaces (get types iface-name)))))
+                  ifaces)]
+    (when (and (seq adj) (has-cycle? adj))
+      (throw (ex-info "Interface definitions contain an inheritance cycle"
+                      {:grafir/error :interface-cycle
+                       :interfaces ifaces}))))
+  ;; Pass 3: Transitive interface declarations and field/argument contracts
+  (doseq [[type-name tdef] types
+          :when (contains? #{:object :interface} (:kind tdef))]
+    (let [declared-ifaces (set (:interfaces tdef))]
+      (doseq [iface-name (:interfaces tdef)
+              :let [iface-def (get types iface-name)]]
+        (doseq [ancestor-iface (:interfaces iface-def)]
+          (when-not (contains? declared-ifaces ancestor-iface)
             (throw (ex-info (str "Type " type-name " implements " iface-name
-                                 " but is missing field " fname)
-                            {:grafir/error :missing-interface-field
+                                 " and must also transitively declare interface " ancestor-iface)
+                            {:grafir/error :missing-transitive-interface
                              :type type-name
                              :interface iface-name
-                             :field fname})))
-          (when-not (subtype? types (:type impl-field) (:type iface-field))
-            (throw (ex-info (str "Field " type-name "." fname " has type " (:type impl-field)
-                                 " which is not a subtype of " iface-name "." fname
-                                 " type " (:type iface-field))
-                            {:grafir/error :incompatible-interface-field-type
-                             :type type-name
-                             :interface iface-name
-                             :field fname
-                             :actual (:type impl-field)
-                             :expected (:type iface-field)})))
-          ;; Interface arguments must match in type; extra args on impl must be nullable
-          (doseq [[aname iface-arg] (:args iface-field)]
-            (let [impl-arg (get-in impl-field [:args aname])]
-              (when-not impl-arg
-                (throw (ex-info (str "Field " type-name "." fname " is missing argument " aname
-                                     " required by interface " iface-name)
-                                {:grafir/error :missing-interface-arg
-                                 :type type-name
-                                 :interface iface-name
-                                 :field fname
-                                 :arg aname})))
-              (when-not (= (:type impl-arg) (:type iface-arg))
-                (throw (ex-info (str "Argument " type-name "." fname "(" aname ")"
-                                     " type " (:type impl-arg)
-                                     " does not match interface " iface-name " type " (:type iface-arg))
-                                {:grafir/error :incompatible-interface-arg-type
-                                 :type type-name
-                                 :interface iface-name
-                                 :field fname
-                                 :arg aname})))))
-          (doseq [[aname impl-arg] (:args impl-field)
-                  :when (not (contains? (:args iface-field) aname))]
-            (when (and (non-null-type? (:type impl-arg))
-                       (not (:has-default? impl-arg)))
-              (throw (ex-info (str "Extra argument " type-name "." fname "(" aname ")"
-                                   " beyond interface " iface-name " must be nullable or have a default")
-                              {:grafir/error :invalid-extra-interface-arg
+                             :missing-interface ancestor-iface}))))
+        (doseq [[fname iface-field] (:fields iface-def)]
+          (let [impl-field (get-in tdef [:fields fname])]
+            (when-not impl-field
+              (throw (ex-info (str "Type " type-name " implements " iface-name
+                                   " but is missing field " fname)
+                              {:grafir/error :missing-interface-field
+                               :type type-name
+                               :interface iface-name
+                               :field fname})))
+            (when-not (subtype? types (:type impl-field) (:type iface-field))
+              (throw (ex-info (str "Field " type-name "." fname " has type " (:type impl-field)
+                                   " which is not a subtype of " iface-name "." fname
+                                   " type " (:type iface-field))
+                              {:grafir/error :incompatible-interface-field-type
                                :type type-name
                                :interface iface-name
                                :field fname
-                               :arg aname})))))))))
+                               :actual (:type impl-field)
+                               :expected (:type iface-field)})))
+            ;; Interface arguments must match in type; extra args on impl must be nullable
+            (doseq [[aname iface-arg] (:args iface-field)]
+              (let [impl-arg (get-in impl-field [:args aname])]
+                (when-not impl-arg
+                  (throw (ex-info (str "Field " type-name "." fname " is missing argument " aname
+                                       " required by interface " iface-name)
+                                  {:grafir/error :missing-interface-arg
+                                   :type type-name
+                                   :interface iface-name
+                                   :field fname
+                                   :arg aname})))
+                (when-not (= (:type impl-arg) (:type iface-arg))
+                  (throw (ex-info (str "Argument " type-name "." fname "(" aname ")"
+                                       " type " (:type impl-arg)
+                                       " does not match interface " iface-name " type " (:type iface-arg))
+                                  {:grafir/error :incompatible-interface-arg-type
+                                   :type type-name
+                                   :interface iface-name
+                                   :field fname
+                                   :arg aname})))))
+            (doseq [[aname impl-arg] (:args impl-field)
+                    :when (not (contains? (:args iface-field) aname))]
+              (when (and (non-null-type? (:type impl-arg))
+                         (not (:has-default? impl-arg)))
+                (throw (ex-info (str "Extra argument " type-name "." fname "(" aname ")"
+                                     " beyond interface " iface-name " must be nullable or have a default")
+                                {:grafir/error :invalid-extra-interface-arg
+                                 :type type-name
+                                 :interface iface-name
+                                 :field fname
+                                 :arg aname}))))))))))
 
 
 (defn- namespaced-adapter-keys
@@ -782,6 +807,18 @@
                                               (when (input-malli-type? tdef)
                                                 [r tk]))))
                                     raw-types)
+          merge-generated-type
+          (fn [acc gk gdef]
+            (if-let [prev (get acc gk)]
+              (if (= (normalize-enum-values gk (:values prev))
+                     (normalize-enum-values gk (:values gdef)))
+                acc
+                (throw (ex-info (str "Malli-generated enum " gk " collides with an incompatible generated definition")
+                                {:grafir/error :malli-type-collision
+                                 :type gk
+                                 :existing prev
+                                 :generated gdef})))
+              (assoc acc gk gdef)))
           {:keys [expanded-types generated-types]}
           (reduce-kv
             (fn [acc tk tdef]
@@ -796,11 +833,26 @@
                         (schema-malli/expand-object tk tdef malli-opts))]
                   (-> acc
                       (assoc-in [:expanded-types tk] type-def)
-                      (update :generated-types merge generated-types)))
+                      (update :generated-types #(reduce-kv merge-generated-type % generated-types))))
                 (assoc-in acc [:expanded-types tk] tdef)))
             {:expanded-types {}
              :generated-types {}}
             raw-types)
+          _ (doseq [[gk gdef] generated-types]
+              (when (or (contains? builtin-scalars gk)
+                        (contains? (:scalars schema-def) gk))
+                (throw (ex-info (str "Malli-generated enum " gk " collides with scalar " gk)
+                                {:grafir/error :malli-type-collision
+                                 :type gk})))
+              (when-let [explicit (get expanded-types gk)]
+                (when-not (and (= :enum (infer-type-kind explicit))
+                               (= (normalize-enum-values gk (:values explicit))
+                                  (normalize-enum-values gk (:values gdef))))
+                  (throw (ex-info (str "Malli-generated enum " gk " collides with incompatible type " gk)
+                                  {:grafir/error :malli-type-collision
+                                   :type gk
+                                   :existing explicit
+                                   :generated gdef})))))
           all-raw-types (merge generated-types expanded-types)
           type-kinds (merge (zipmap builtin-scalar-names (repeat :scalar))
                             (zipmap (keys (:scalars schema-def)) (repeat :scalar))

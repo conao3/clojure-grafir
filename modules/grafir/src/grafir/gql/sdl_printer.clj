@@ -35,26 +35,71 @@
     (.toString sb)))
 
 
+(defn- blank-gql-line?
+  [^String s]
+  (let [n (.length s)]
+    (loop [i 0]
+      (if (< i n)
+        (let [c (.charAt s i)]
+          (if (or (= c \space) (= c \tab))
+            (recur (unchecked-inc i))
+            false))
+        true))))
+
+
+(defn- block-string-safe?
+  "Returns true when s can be printed as a GraphQL block string and parsed back
+   via BlockStringValue(rawValue) identically without loss of leading/trailing
+   blank lines, common indentation, blank-line whitespace, CR, or control chars."
+  [^String s]
+  (let [n (.length s)]
+    (and (pos? n)
+         (loop [i 0]
+           (if (< i n)
+             (let [c (.charAt s i)
+                   code (int c)]
+               (if (or (>= code 0x0020) (= c \newline) (= c \tab))
+                 (recur (unchecked-inc i))
+                 false))
+             true))
+         (let [lines (str/split s #"\n" -1)
+               cnt (count lines)]
+           (and (not (blank-gql-line? (nth lines 0)))
+                (not (blank-gql-line? (nth lines (dec cnt))))
+                (every? (fn [^String l]
+                          (if (blank-gql-line? l)
+                            (.isEmpty l)
+                            true))
+                        lines)
+                (boolean
+                  (some (fn [^String l]
+                          (and (not (.isEmpty l))
+                               (let [c0 (.charAt l 0)]
+                                 (and (not= c0 \space) (not= c0 \tab)))))
+                        lines)))))))
+
+
 (defn- format-block-string
   [^String s indent]
-  (let [escaped (str/replace s "\"\"\"" "\\\"\"\"")
-        lines (str/split escaped #"\r\n|\n|\r" -1)]
-    (if (and (= (count lines) 1)
-             (not (str/ends-with? escaped "\""))
-             (not (str/starts-with? escaped " "))
-             (not (str/starts-with? escaped "\t")))
-      (str indent "\"\"\"" escaped "\"\"\"")
-      (let [body (str/join "\n" (map (fn [l]
-                                       (if (str/blank? l)
-                                         ""
-                                         (str indent l)))
-                                     lines))]
-        (str indent "\"\"\"\n" body "\n" indent "\"\"\"")))))
+  (if-not (block-string-safe? s)
+    (str indent (escape-string-literal s))
+    (let [escaped (str/replace s "\"\"\"" "\\\"\"\"")
+          lines (str/split escaped #"\n" -1)]
+      (if (and (= (count lines) 1)
+               (not (str/ends-with? escaped "\""))
+               (not (str/ends-with? escaped "\\")))
+        (str indent "\"\"\"" escaped "\"\"\"")
+        (let [body (str/join "\n" (map (fn [^String l]
+                                         (if (.isEmpty l)
+                                           ""
+                                           (str indent l)))
+                                       lines))]
+          (str indent "\"\"\"\n" body "\n" indent "\"\"\""))))))
 
 
 (defn- format-description
   [desc indent]
-  (when (and (string? desc) (not (str/blank? desc)))
+  (when (string? desc)
     (str (format-block-string desc indent) "\n")))
 
 

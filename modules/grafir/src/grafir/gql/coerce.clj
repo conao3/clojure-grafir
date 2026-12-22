@@ -346,6 +346,50 @@
         schema-fields))))
 
 
+(defn- check-coerced-variable-value
+  "Validates non-null constraints on an already-coerced variable value against
+   type-expr without re-running custom scalar :parse-value or domain validators."
+  [schema type-expr value path loc]
+  (let [type-expr (ast-type->edn type-expr)]
+    (cond
+      (non-null-type? type-expr)
+      (if (nil? value)
+        (throw (coercion-error "Expected non-null value, got null" path loc))
+        (check-coerced-variable-value schema (second type-expr) value path loc))
+
+      (nil? value)
+      nil
+
+      (list-type? type-expr)
+      (let [inner-type (second type-expr)]
+        (if (sequential? value)
+          (vec (map-indexed (fn [idx item]
+                              (check-coerced-variable-value schema inner-type item (conj path idx) loc))
+                            value))
+          [(check-coerced-variable-value schema inner-type value (conj path 0) loc)]))
+
+      :else
+      (let [type-def (when-not (contains? built-in-scalars type-expr)
+                       (lookup-type schema type-expr))]
+        (if (and type-def (= :input-object (:kind type-def)) (map? value))
+          (do
+            (doseq [[field-name {:keys [key def]}] (input-fields-map type-def)]
+              (let [field-type (ast-type->edn (:type def))
+                    field-path (conj path field-name)
+                    has-key? (or (contains? value key) (contains? value field-name))
+                    fv (cond
+                         (contains? value key) (get value key)
+                         (contains? value field-name) (get value field-name)
+                         :else nil)]
+                (if has-key?
+                  (check-coerced-variable-value schema field-type fv field-path loc)
+                  (when (and (non-null-type? field-type) (not (has-default? def)))
+                    (throw (coercion-error (str "Missing required field '" field-name "' on " (name type-expr))
+                                           field-path loc))))))
+            value)
+          value)))))
+
+
 (defn- coerce-literal*
   [schema type-expr ast-node variable-values path]
   (let [type-expr (ast-type->edn type-expr)
@@ -361,8 +405,7 @@
                 (throw (coercion-error (str "Variable '$" var-name "' is null for non-null type")
                                        path loc))
                 nil)
-              ;; Variable values are already coerced or runtime values; validate against type
-              (coerce-input-value* schema type-expr v path)))
+              (check-coerced-variable-value schema type-expr v path loc)))
           (if (non-null-type? type-expr)
             (throw (coercion-error (str "Variable '$" var-name "' is missing for non-null type")
                                    path loc))

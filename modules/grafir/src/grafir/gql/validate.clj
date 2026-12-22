@@ -79,7 +79,8 @@
      :alias-count (volatile! 0)
      :alias-limit-reported? (volatile! false)
      :fragments (volatile! {})
-     :frag-alias-counts (volatile! {})}))
+     :frag-alias-counts (volatile! {})
+     :frag-dir-usages (volatile! {})}))
 
 
 (defn- add-error!
@@ -215,6 +216,35 @@
   (and (number? v) (Double/isFinite (double v))))
 
 
+(defn- collect-nested-variables!
+  "Walks an AST value node inside a custom scalar literal, recording any nested
+   :variable nodes into var-usages with :any-input? true and returning true when
+   at least one nested variable was encountered."
+  [value-node var-usages]
+  (case (:kind value-node)
+    :variable
+    (do
+      (when var-usages
+        (vswap! var-usages conj {:name (:name value-node)
+                                 :any-input? true
+                                 :loc (:loc value-node)}))
+      true)
+
+    :list
+    (reduce (fn [found? item]
+              (or (collect-nested-variables! item var-usages) found?))
+            false
+            (:values value-node))
+
+    :object
+    (reduce (fn [found? {:keys [value]}]
+              (or (collect-nested-variables! value var-usages) found?))
+            false
+            (:fields value-node))
+
+    false))
+
+
 (defn- validate-value!
   "Validates an AST value node against expected-type. Records variable usages
    into var-usages (volatile vector of {:name :type :has-default? :one-of? :loc})."
@@ -264,15 +294,16 @@
               :ID (when-not (or (= vkind :string) (= vkind :int))
                     (add-error! vctx (str "Expected ID value, found " (name vkind)) loc))
               ;; Custom scalar
-              (when-let [parse-lit (:parse-literal tdef)]
-                (try
-                  (let [res (parse-lit value-node)]
-                    (when (= res :grafir/invalid)
-                      (add-error! vctx (str "Invalid value for scalar " (name expected-type)) loc)))
-                  (catch Exception e
-                    (add-error! vctx (str "Invalid value for scalar " (name expected-type)
-                                          ": " (.getMessage e))
-                                loc)))))
+              (when-not (collect-nested-variables! value-node var-usages)
+                (when-let [parse-lit (:parse-literal tdef)]
+                  (try
+                    (let [res (parse-lit value-node)]
+                      (when (= res :grafir/invalid)
+                        (add-error! vctx (str "Invalid value for scalar " (name expected-type)) loc)))
+                    (catch Exception e
+                      (add-error! vctx (str "Invalid value for scalar " (name expected-type)
+                                            ": " (.getMessage e))
+                                  loc))))))
 
             :enum
             (if (= vkind :enum)
@@ -915,26 +946,35 @@
         ;; Validate operation directives
         (validate-directives! vctx (:directives op) (op-directive-location op-type) var-usages)
         ;; Validate selection set against root type
-        (if-let [root-type (op-root-type (:schema vctx) op-type)]
-          (do
-            (validate-overlapping-fields! vctx root-type (:selection-set op))
-            (validate-selection-set! vctx root-type (:selection-set op) 0 #{} (volatile! #{}) var-usages used-frags))
-          (add-error! vctx (str "Schema is not configured for " (name op-type) " operations") op-loc))
+        (let [op-used-frags (volatile! #{})]
+          (if-let [root-type (op-root-type (:schema vctx) op-type)]
+            (do
+              (validate-overlapping-fields! vctx root-type (:selection-set op))
+              (validate-selection-set! vctx root-type (:selection-set op) 0 #{} (volatile! #{}) var-usages op-used-frags))
+            (add-error! vctx (str "Schema is not configured for " (name op-type) " operations") op-loc))
+          (when used-frags
+            (vswap! used-frags into @op-used-frags))
+          (let [frag-dir-usages @(:frag-dir-usages vctx)]
+            (doseq [fname @op-used-frags
+                    :let [du (get frag-dir-usages fname)]
+                    :when (seq du)]
+              (vswap! var-usages into du))))
         ;; Check all variable uses defined & in allowed positions
         (let [defined @var-defs
               used-names (volatile! #{})
               all-types (:all-types vctx)]
-          (doseq [{:keys [name type has-default? one-of? loc]} @var-usages]
+          (doseq [{:keys [name type has-default? one-of? any-input? loc]} @var-usages]
             (if-let [vd (get defined name)]
               (do
                 (vswap! used-names conj name)
-                (let [dv (:default-value vd)
-                      has-non-null-default? (and (some? dv) (not= :null (:kind dv)))]
-                  (when-not (variable-allowed-in-position?
-                              all-types (:type vd) has-non-null-default? type has-default? one-of?)
-                    (add-error! vctx
-                                (str "Variable '$" name "' is not allowed in this position")
-                                loc))))
+                (when-not any-input?
+                  (let [dv (:default-value vd)
+                        has-non-null-default? (and (some? dv) (not= :null (:kind dv)))]
+                    (when-not (variable-allowed-in-position?
+                                all-types (:type vd) has-non-null-default? type has-default? one-of?)
+                      (add-error! vctx
+                                  (str "Variable '$" name "' is not allowed in this position")
+                                  loc)))))
               (add-error! vctx (str "Variable '$" name "' is not defined") loc)))
           ;; Check all declared variables are used
           (doseq [[vname vd] defined]
@@ -1001,7 +1041,10 @@
 
          ;; Validate fragment definitions (type condition, directives, cycles)
          (doseq [fdef @fragments]
-           (validate-directives! vctx (:directives fdef) :FRAGMENT_DEFINITION nil)
+           (let [dir-usages (volatile! [])]
+             (validate-directives! vctx (:directives fdef) :FRAGMENT_DEFINITION dir-usages)
+             (when (seq @dir-usages)
+               (vswap! (:frag-dir-usages vctx) update (:name fdef) (fnil into []) @dir-usages)))
            (let [tc (:type-condition fdef)
                  tdef (lookup-type vctx (keyword tc))]
              (cond

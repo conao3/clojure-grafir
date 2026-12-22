@@ -2,6 +2,9 @@
   (:require
     [clojure.string :as str]
     [clojure.test :refer [deftest is testing]]
+    [clojure.test.check.clojure-test :refer [defspec]]
+    [clojure.test.check.generators :as gen]
+    [clojure.test.check.properties :as prop]
     [grafir.gql.parser :as parser]
     [grafir.gql.sdl-printer :as sdl-printer]))
 
@@ -96,3 +99,52 @@
   (is (= "\"a\\\"b\\nc\"" (sdl-printer/print-value "a\"b\nc")))
   (is (= "ACTIVE" (sdl-printer/print-value "ACTIVE" sample-compiled-schema :Status)))
   (is (= "{a: 1, b: \"x\"}" (sdl-printer/print-value {:b "x" :a 1}))))
+
+
+(defn- roundtrip-description
+  [desc]
+  (let [sdl (sdl-printer/print-schema
+              {:types {:Box {:kind :object
+                             :description desc
+                             :fields {:v {:type :String
+                                          :description desc}}}}})
+        tdef (first (:definitions (parser/parse-type-system sdl)))
+        fdef (first (:fields tdef))]
+    [(:description tdef) (:description fdef)]))
+
+
+(deftest description-edge-cases-roundtrip-test
+  (doseq [desc ["hello\\"
+                "\"\"\""
+                "\\\"\"\""
+                "  leading spaces"
+                "\tleading tab"
+                "  indented1\n  indented2"
+                "line1\n  line2"
+                "  line1\nline2"
+                "\nleading blank line"
+                "trailing blank line\n"
+                "a\n   \nb"
+                "carriage\rreturn"
+                "control\u0000\u0007\u001fchars"
+                ""
+                "   "
+                "quoteEnd\""
+                "twoQuotes\"\""]]
+    (is (= [desc desc] (roundtrip-description desc)) (pr-str desc))))
+
+
+(def ^:private gen-description
+  (gen/fmap
+    #(apply str %)
+    (gen/vector
+      (gen/frequency
+        [[10 gen/char-ascii]
+         [4 (gen/elements [\" \\ \newline \return \tab \space])]
+         [2 (gen/elements [\u0000 \u0007 \u000b \u001f \u3042 \u6f22])]
+         [2 (gen/return "\"\"\"")]]))))
+
+
+(defspec description-print-parse-roundtrip-prop 200
+  (prop/for-all [desc gen-description]
+                (= [desc desc] (roundtrip-description desc))))

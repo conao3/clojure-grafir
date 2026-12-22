@@ -416,6 +416,23 @@
                          (filterv #(not (contains? all-excluded-set %)) entry-order))}))))
 
 
+(defn- merge-generated-types
+  [existing-map new-map]
+  (reduce-kv
+    (fn [acc k new-def]
+      (if-let [prev (get acc k)]
+        (if (= prev new-def)
+          acc
+          (throw (ex-info (str "Malli-generated enum " k " collides with an incompatible generated definition")
+                          {:grafir/error :malli-type-collision
+                           :type k
+                           :existing prev
+                           :generated new-def})))
+        (assoc acc k new-def)))
+    existing-map
+    new-map))
+
+
 (defn- map-exposed-fields
   [type-name entries exposed-keys {:keys [type-mappers ref->gql-type]}]
   (reduce
@@ -431,7 +448,7 @@
                                :nullable? optional?})]
         (-> acc
             (assoc-in [:mapped-fields field-kw] {:type type})
-            (update :generated-types merge generated-types))))
+            (update :generated-types merge-generated-types generated-types))))
     {:mapped-fields {}
      :generated-types {}}
     exposed-keys))
