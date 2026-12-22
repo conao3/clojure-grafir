@@ -53,7 +53,7 @@
                     {:grafir/error-kind :cancelled
                      :grafir/public? true
                      :extensions {:code "CANCELLED"}})))
-  (when (and deadline-ns (> (System/nanoTime) (long deadline-ns)))
+  (when (and deadline-ns (pos? (unchecked-subtract (System/nanoTime) (long deadline-ns))))
     (throw (ex-info "Execution timed out"
                     {:grafir/error-kind :timeout
                      :grafir/public? true

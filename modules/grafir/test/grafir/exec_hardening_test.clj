@@ -677,3 +677,76 @@
       (is (= 2 (count @seen)))
       (is (some #(instance? AssertionError (:throwable %)) @seen))
       (is (some #(instance? StackOverflowError (:throwable %)) @seen)))))
+
+
+(deftest execution-boundaries-and-reliability-test
+  (testing "FB-04: exceptions thrown by :on-event do not break query or committed mutation execution"
+    (let [writes (atom 0)
+          s (schema/compile-schema
+              {:auth-mode :permissive
+               :types {:Query {:fields {:hello {:type :String :resolve (constantly "world")}}}
+                       :Mutation {:fields {:save {:type :String
+                                                  :resolve (fn [_ _ _]
+                                                             (swap! writes inc)
+                                                             "saved")}}}}})
+          bad-hook (fn [_] (throw (RuntimeException. "telemetry sink down")))]
+      (is (= {:data {:hello "world"}}
+             (exec/execute s "{ hello }" {:on-event bad-hook})))
+      (is (= {:data {:save "saved"}}
+             (exec/execute s "mutation { save }" {:on-event bad-hook})))
+      (is (= 1 @writes))))
+
+  (testing "FB-05: multiple aliases of the same step-less property report distinct error paths"
+    (let [s (schema/compile-schema
+              {:auth-mode :permissive
+               :types {:User {:fields {:tags {:type [:list :String] :max 2}}}
+                       :Query {:fields {:u {:type :User
+                                            :resolve (constantly {:tags ["x" "y" "z"]})}}}}})
+          res (exec/execute s "{ u { a: tags b: tags } }")]
+      (is (= {:u {:a nil :b nil}} (:data res)))
+      (is (= 2 (count (:errors res))))
+      (is (= #{["u" "a"] ["u" "b"]} (into #{} (map :path) (:errors res))))))
+
+  (testing "FB-06 & FB-07: invalid or throwing :resolve-type and non-sequential list values report to :on-error and isolate failure"
+    (let [errors-seen (atom [])
+          s (schema/compile-schema
+              {:auth-mode :permissive
+               :types {:A {:kind :object :fields {:a {:type :String}}}
+                       :B {:kind :object :fields {:b {:type :String}}}
+                       :C {:kind :object :fields {:c {:type :String}}}
+                       :Item {:kind :union
+                              :members [:A :B]
+                              :resolve-type (fn [_ v]
+                                              (case (:mode v)
+                                                :throw (throw (RuntimeException. "type resolver exploded"))
+                                                :wrong :C
+                                                :nil nil
+                                                :ok :A))}
+                       :Query {:fields {:good {:type :Item :resolve (constantly {:mode :ok :a "ok"})}
+                                        :wrongType {:type :Item :resolve (constantly {:mode :wrong :c "nope"})}
+                                        :throwingType {:type :Item :resolve (constantly {:mode :throw})}
+                                        :unresolvedType {:type :Item :resolve (constantly {:mode :nil})}
+                                        :badList {:type [:list :Int] :resolve (constantly #{1 2})}}}}})
+          res (exec/execute s
+                            "{ good { ... on A { a } } wrongType { __typename } throwingType { __typename } unresolvedType { __typename } badList }"
+                            {:on-error #(swap! errors-seen conj %)})]
+      (is (= {:good {:a "ok"}
+              :wrongType nil
+              :throwingType nil
+              :unresolvedType nil
+              :badList nil}
+             (:data res)))
+      (is (= #{["wrongType"] ["throwingType"] ["unresolvedType"] ["badList"]}
+             (into #{} (map :path) (:errors res))))
+      (is (= #{["wrongType"] ["throwingType"] ["unresolvedType"] ["badList"]}
+             (into #{} (map :path) @errors-seen)))))
+
+  (testing "FB-08: extreme or malformed :timeout-ms values never leak raw ArithmeticException or ClassCastException"
+    (let [s (schema/compile-schema
+              {:auth-mode :permissive
+               :types {:Query {:fields {:hello {:type :String :resolve (constantly "world")}}}}})]
+      (is (= {:data {:hello "world"}}
+             (exec/execute s "{ hello }" {:timeout-ms Long/MAX_VALUE})))
+      (let [bad-res (exec/execute s "{ hello }" {:timeout-ms "not-a-number"})]
+        (is (seq (:errors bad-res)))
+        (is (= "INTERNAL_SERVER_ERROR" (get-in bad-res [:errors 0 :extensions :code])))))))

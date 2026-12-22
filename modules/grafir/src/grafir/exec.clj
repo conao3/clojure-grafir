@@ -35,10 +35,24 @@
   (/ (double (- (now-ns) start-ns)) 1000000.0))
 
 
+(defn rethrow-if-fatal!
+  "Rethrows fatal JVM errors (ThreadDeath and VirtualMachineError other than
+   StackOverflowError) that must never be caught by request or field boundaries."
+  [^Throwable t]
+  (when (or (instance? ThreadDeath t)
+            (and (instance? VirtualMachineError t)
+                 (not (instance? StackOverflowError t))))
+    (throw t)))
+
+
 (defn- emit!
   [on-event event-map]
   (when (fn? on-event)
-    (on-event event-map)))
+    (try
+      (on-event event-map)
+      (catch Throwable t
+        (rethrow-if-fatal! t)
+        nil))))
 
 
 (defn- cancelled-error
@@ -55,16 +69,6 @@
             cause)))
 
 
-(defn rethrow-if-fatal!
-  "Rethrows fatal JVM errors (ThreadDeath and VirtualMachineError other than
-   StackOverflowError) that must never be caught by request or field boundaries."
-  [^Throwable t]
-  (when (or (instance? ThreadDeath t)
-            (and (instance? VirtualMachineError t)
-                 (not (instance? StackOverflowError t))))
-    (throw t)))
-
-
 (defn- rethrow-if-abort!
   [^Throwable t]
   (rethrow-if-fatal! t)
@@ -75,12 +79,30 @@
     (throw t)))
 
 
+(def ^:private ^:const max-timeout-ms
+  4611686018427)
+
+
+(defn- compute-deadline-ns
+  [^long start-ns timeout-ms]
+  (when (some? timeout-ms)
+    (when (or (not (number? timeout-ms))
+              (and (float? timeout-ms) (Double/isNaN (double timeout-ms))))
+      (throw (ex-info (str "Invalid :timeout-ms option: " (pr-str timeout-ms))
+                      {:grafir/error-kind :invalid-option})))
+    (let [clamped (cond
+                    (>= timeout-ms max-timeout-ms) max-timeout-ms
+                    (<= timeout-ms (- max-timeout-ms)) (- max-timeout-ms)
+                    :else (long (Math/ceil (double timeout-ms))))]
+      (unchecked-add start-ns (* clamped 1000000)))))
+
+
 (defn- check-deadline!
   [deadline-ns]
   (when (Thread/interrupted)
     (.interrupt (Thread/currentThread))
     (throw (cancelled-error)))
-  (when (and deadline-ns (> (now-ns) (long deadline-ns)))
+  (when (and deadline-ns (pos? (unchecked-subtract (long (now-ns)) (long deadline-ns))))
     (throw (ex-info "Execution timed out"
                     {:grafir/error-kind :timeout
                      :grafir/public? true
@@ -93,7 +115,7 @@
    nil when the request has no deadline."
   [deadline-ns]
   (when deadline-ns
-    (max 1 (long (Math/ceil (/ (double (- (long deadline-ns) (now-ns))) 1000000.0))))))
+    (max 1 (long (Math/ceil (/ (double (unchecked-subtract (long deadline-ns) (long (now-ns)))) 1000000.0))))))
 
 
 (def ^:private internal-error-extensions
@@ -230,9 +252,17 @@
                        (some? (:type (meta value)))
                        (:type (meta value))
 
-                       :else nil)]
-        (when (some? resolved)
-          (keyword resolved))))))
+                       :else nil)
+            candidate (cond
+                        (keyword? resolved) resolved
+                        (and (string? resolved) (seq resolved)) (keyword resolved)
+                        (symbol? resolved) (keyword (name resolved))
+                        :else nil)
+            cdef (when candidate (get all-types candidate))]
+        (when (and candidate
+                   (= :object (:kind cdef))
+                   (type-matches-condition? all-types candidate abstract-type-kw))
+          candidate)))))
 
 
 (defn- unwrap-resolver-result
@@ -623,11 +653,9 @@
       (and (vector? inner) (= :list (first inner)))
       (cond
         (not (sequential? val))
-        (do
-          (vswap! field-errors assoc (vec path)
-                  {:message "Internal server error"
-                   :path (vec path)
-                   :extensions internal-error-extensions})
+        (let [err (ex-info (str "Expected sequential value for list type, got " (type val))
+                           {:grafir/error-kind :serialization})]
+          (vswap! field-errors assoc (vec path) (mask-exception ectx err path nil))
           (assoc base-meta :null? true))
 
         (and list-max (> (count val) (long list-max)))
@@ -668,14 +696,17 @@
               (assoc base-meta :null? true)))
 
           (:object :interface :union)
-          (let [concrete (resolve-concrete-type all-types ctx inner val)]
+          (let [concrete (try
+                           (or (resolve-concrete-type all-types ctx inner val)
+                               (throw (ex-info (str "Could not resolve concrete object type for " (name inner))
+                                               {:grafir/error-kind :type-resolution
+                                                :abstract-type inner})))
+                           (catch Throwable t
+                             (rethrow-if-abort! t)
+                             (vswap! field-errors assoc (vec path) (mask-exception ectx t path nil))
+                             nil))]
             (if-not concrete
-              (do
-                (vswap! field-errors assoc (vec path)
-                        {:message "Internal server error"
-                         :path (vec path)
-                         :extensions internal-error-extensions})
-                (assoc base-meta :null? true))
+              (assoc base-meta :null? true)
               (let [cid (count @child-collector)]
                 (vswap! child-collector conj {:id cid
                                               :parent-val val
@@ -783,7 +814,9 @@
                         (merge-applicable-shape-fields))]
     (mapv (fn [sf]
             [sf (lookup-schema-field-def all-types concrete-type sf)
-             [(:step/id sf) concrete-type (:parent-type sf) (:field-name sf) (:args sf) (:meta-field? sf)]])
+             [(:step/id sf)
+              (when (nil? (:step/id sf)) (:response-key sf))
+              concrete-type (:parent-type sf) (:field-name sf) (:args sf) (:meta-field? sf)]])
           applicable)))
 
 
@@ -1259,12 +1292,11 @@
                  adapter-ctx wrap-mutation error-locations?]} opts
          ctx (or ctx {})
          total-t0 (now-ns)
-         deadline-ns (when (some? timeout-ms)
-                       (+ total-t0 (* (long timeout-ms) 1000000)))
          pre-result
          (try
-           (check-deadline! deadline-ns)
-           (let [compiled-plan
+           (let [deadline-ns (compute-deadline-ns total-t0 timeout-ms)
+                 _ (check-deadline! deadline-ns)
+                 compiled-plan
                  (if (plan-ir? query-or-plan)
                    (let [p (guard-plan-ctx compiled-schema query-or-plan ctx deadline-ns)]
                      (plan/check-cost! (:plan/cost-bound p) max-cost)
@@ -1309,7 +1341,7 @@
                                       :step-count (count (:plan/steps p))
                                       :depth (:plan/depth p)})
                      p))]
-             {:ok? true :plan compiled-plan})
+             {:ok? true :plan compiled-plan :deadline-ns deadline-ns})
            (catch Throwable t
              {:ok? false :errors (format-pre-exec-error on-error :plan t)}))]
      (if-not (:ok? pre-result)
@@ -1319,6 +1351,7 @@
                           :error-count (count (:errors pre-result))})
          {:errors (:errors pre-result)})
        (let [p (:plan pre-result)
+             deadline-ns (:deadline-ns pre-result)
              _ (when-let [observe (::observe-plan opts)] (observe p))
              op-type (get-in p [:plan/operation :type])
              root-type (get-in p [:plan/shape :root])
