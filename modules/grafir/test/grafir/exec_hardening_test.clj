@@ -2,6 +2,9 @@
   (:require
     [clojure.string :as str]
     [clojure.test :refer [deftest is testing]]
+    [clojure.test.check.clojure-test :refer [defspec]]
+    [clojure.test.check.generators :as gen]
+    [clojure.test.check.properties :as prop]
     [grafir.adapter :as adapter]
     [grafir.exec :as exec]
     [grafir.plan :as plan]
@@ -759,3 +762,58 @@
         (let [bad-res (exec/execute s "{ hello }" {:timeout-ms invalid})]
           (is (seq (:errors bad-res)))
           (is (= "INTERNAL_SERVER_ERROR" (get-in bad-res [:errors 0 :extensions :code]))))))))
+
+
+(def ^:private nested-grid-cell-gen
+  (gen/frequency [[7 (gen/fmap (fn [n] {:id n :name (str "User-" n)}) (gen/elements ["u1" "u2" "u3"]))]
+                  [1 (gen/return {:id "u-bad" :name nil})]
+                  [1 (gen/return nil)]]))
+
+
+(def ^:private nested-grid-row-gen
+  (gen/frequency [[8 (gen/vector nested-grid-cell-gen 0 4)]
+                  [1 (gen/return nil)]]))
+
+
+(defspec nested-list-non-null-bubbling-and-list-max-prop 60
+  (let [box (atom [])
+        s (schema/compile-schema
+            {:auth-mode :permissive
+             :types {:User {:fields {:id {:type [:non-null :ID]}
+                                     :name {:type [:non-null :String]}}}
+                     :Query {:fields {:ok {:type [:non-null :String]
+                                           :resolve (fn [_ _ _] "ok")}
+                                      :grid {:type [:list [:non-null [:list [:non-null :User]]]]
+                                             :max 3
+                                             :resolve (fn [_ _ _] @box)}
+                                      :strictGrid {:type [:non-null [:list [:non-null [:list [:non-null :User]]]]]
+                                                   :max 3
+                                                   :resolve (fn [_ _ _] @box)}}}}})]
+    (prop/for-all [matrix (gen/vector nested-grid-row-gen 0 5)]
+                  (reset! box matrix)
+                  (let [over-max? (> (count matrix) 3)
+                        has-null-violation? (boolean
+                                              (some (fn [row]
+                                                      (or (nil? row)
+                                                          (some (fn [u] (or (nil? u) (nil? (:name u)))) row)))
+                                                    matrix))
+                        nullable-res (exec/execute s "{ ok grid { id name } }")
+                        strict-res (exec/execute s "{ ok strictGrid { id name } }")]
+                    (cond
+                      over-max?
+                      (and (= {:ok "ok" :grid nil} (:data nullable-res))
+                           (some #(= "LIST_LIMIT_EXCEEDED" (get-in % [:extensions :code])) (:errors nullable-res))
+                           (nil? (:data strict-res))
+                           (some #(= "LIST_LIMIT_EXCEEDED" (get-in % [:extensions :code])) (:errors strict-res)))
+
+                      has-null-violation?
+                      (and (= {:ok "ok" :grid nil} (:data nullable-res))
+                           (seq (:errors nullable-res))
+                           (nil? (:data strict-res))
+                           (seq (:errors strict-res)))
+
+                      :else
+                      (and (nil? (:errors nullable-res))
+                           (= {:ok "ok" :grid matrix} (:data nullable-res))
+                           (nil? (:errors strict-res))
+                           (= {:ok "ok" :strictGrid matrix} (:data strict-res))))))))

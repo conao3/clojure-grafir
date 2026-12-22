@@ -15,6 +15,9 @@ import {
   GraphQLInt,
   GraphQLBoolean,
   GraphQLString,
+  GraphQLDirective,
+  DirectiveLocation,
+  specifiedDirectives,
   GraphQLError,
   Kind,
   graphqlSync,
@@ -386,10 +389,26 @@ const MutationType = new GraphQLObjectType({
   },
 });
 
+const TagDirective = new GraphQLDirective({
+  name: 'tag',
+  locations: [
+    DirectiveLocation.QUERY,
+    DirectiveLocation.FIELD,
+    DirectiveLocation.FRAGMENT_SPREAD,
+    DirectiveLocation.INLINE_FRAGMENT,
+    DirectiveLocation.FRAGMENT_DEFINITION,
+  ],
+  args: {
+    name: { type: new GraphQLNonNull(GraphQLString) },
+  },
+  isRepeatable: true,
+});
+
 const schema = new GraphQLSchema({
   query: QueryType,
   mutation: MutationType,
   types: [DogType, CatType],
+  directives: [...specifiedDirectives, TagDirective],
 });
 
 const testCases = [
@@ -756,6 +775,213 @@ function extractErrorPaths(result) {
   if (!Array.isArray(errs)) return [];
   return errs.map((e) => e.path ?? null);
 }
+
+
+function createPrng(seed) {
+  let state = seed >>> 0;
+  return function next() {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function generateSeededCases(seed, totalCount) {
+  const rand = createPrng(seed);
+  const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+  const chance = (p) => rand() < p;
+  const generated = [];
+
+  const maybeAlias = (idx) => (chance(0.45) ? `a${idx}_${Math.floor(rand() * 4)}: ` : '');
+  const maybeTags = () => {
+    const r = rand();
+    if (r < 0.55) return '';
+    if (r < 0.8) return ` @tag(name: "t${Math.floor(rand() * 5)}")`;
+    return ` @tag(name: "t1") @tag(name: "t2")`;
+  };
+
+  for (let i = 0; i < totalCount; i += 1) {
+    const id = `fuzz-seed${seed}-${String(i + 1).padStart(3, '0')}`;
+
+    // Every 8th case tests invalid combinations (non-repeatable directive dup, bad fragment spread, @oneOf, bad var)
+    if (i % 8 === 7) {
+      const invalidVariant = Math.floor(i / 8) % 5;
+      if (invalidVariant === 0) {
+        generated.push({
+          id,
+          kind: 'invalid',
+          query: `{ ping @include(if: true) @include(if: ${chance(0.5)}) }`,
+        });
+      } else if (invalidVariant === 1) {
+        generated.push({
+          id,
+          kind: 'invalid',
+          query: `{ user(id: "u-alice") { id ... on Dog { name } } }`,
+        });
+      } else if (invalidVariant === 2) {
+        generated.push({
+          id,
+          kind: 'invalid',
+          query: 'query($by: UserLookup!) { lookupUser(by: $by) { id } }',
+          variables: chance(0.5) ? { by: {} } : { by: { id: 'u-alice', name: 'Alice' } },
+        });
+      } else if (invalidVariant === 3) {
+        generated.push({
+          id,
+          kind: 'invalid',
+          query: 'query($unused: Int = 1) { ping }',
+          variables: {},
+        });
+      } else {
+        generated.push({
+          id,
+          kind: 'invalid',
+          query: 'query($d: Date = "2026-09-01") { echoDate(d: $d) }',
+          variables: { d: 'not-a-valid-date' },
+        });
+      }
+      continue;
+    }
+
+    const useIncVar = chance(0.6);
+    const useSkpVar = chance(0.6);
+    const useLimVar = chance(0.5);
+    const useRoleVar = chance(0.4);
+    const varDefs = [];
+    const vars = {};
+    const fragments = [];
+    let fragSeq = 0;
+
+    const dirCond = () => {
+      const parts = [];
+      if (chance(0.35)) {
+        if (useIncVar) {
+          parts.push('@include(if: $inc)');
+        } else {
+          parts.push(`@include(if: ${chance(0.7)})`);
+        }
+      }
+      if (chance(0.35)) {
+        if (useSkpVar) {
+          parts.push('@skip(if: $skp)');
+        } else {
+          parts.push(`@skip(if: ${chance(0.3)})`);
+        }
+      }
+      const tagStr = maybeTags();
+      if (tagStr) parts.push(tagStr.trim());
+      return parts.length > 0 ? ' ' + parts.join(' ') : '';
+    };
+
+    const userLeaf = () => pick(['id', 'name', 'role', 'nickname', 'joinedOn', '__typename']);
+    const buildUserSel = (depth, allowBroken) => {
+      const fields = [`${maybeAlias(1)}${userLeaf()}${dirCond()}`, `${maybeAlias(2)}${userLeaf()}${dirCond()}`];
+      if (depth < 2 && chance(0.45)) {
+        const fk = pick(['friends', 'nullableFriends']);
+        fields.push(`${maybeAlias(3)}${fk}${dirCond()} { id name ${chance(0.5) ? 'role' : '__typename'} }`);
+      }
+      if (allowBroken && chance(0.25)) {
+        fields.push(chance(0.5) ? `${maybeAlias(4)}strictTag${dirCond()}` : `${maybeAlias(4)}brokenBox${dirCond()} { mustExist }`);
+      }
+      if (chance(0.4)) {
+        fields.push(`... on Named${dirCond()} { ${maybeAlias(5)}name }`);
+      }
+      if (chance(0.35)) {
+        fragSeq += 1;
+        const fn = `UF_${i}_${fragSeq}`;
+        fragments.push(`fragment ${fn} on User${maybeTags()} { ${maybeAlias(6)}id ${maybeAlias(7)}role }`);
+        fields.push(`...${fn}${dirCond()}`);
+      }
+      return `{ ${fields.join(' ')} }`;
+    };
+
+    const roots = [];
+    const numRoots = 1 + Math.floor(rand() * 3);
+    let usedLim = false;
+    let usedRole = false;
+
+    for (let r = 0; r < numRoots; r += 1) {
+      const choice = Math.floor(rand() * 8);
+      const al = `r${r}_${Math.floor(rand() * 3)}: `;
+      if (choice === 0) {
+        roots.push(`${al}ping${dirCond()}`);
+      } else if (choice === 1) {
+        const uid = pick(['u-alice', 'u-bob', 'u-missing']);
+        roots.push(`${al}user(id: "${uid}")${dirCond()} ${buildUserSel(1, false)}`);
+      } else if (choice === 2) {
+        const limArg = useLimVar ? (usedLim = true, '$lim') : String(pick([1, 2, 5]));
+        const roleArg = useRoleVar ? (usedRole = true, ', filter: { role: $role }') : (chance(0.4) ? `, filter: { role: ${pick(['ADMIN', 'EDITOR'])} }` : '');
+        roots.push(`${al}users(limit: ${limArg}${roleArg})${dirCond()} ${buildUserSel(1, false)}`);
+      } else if (choice === 3) {
+        const nid = pick(['u-alice', 'u-bob', 'a-1', 'none']);
+        let articlePart = `... on Article${dirCond()} { title publishedOn tags author { id name } }`;
+        if (chance(0.4)) {
+          fragSeq += 1;
+          const fn = `AF_${i}_${fragSeq}`;
+          fragments.push(`fragment ${fn} on Article${maybeTags()} { id title tags }`);
+          articlePart = `...${fn}${dirCond()}`;
+        }
+        roots.push(`${al}node(id: "${nid}")${dirCond()} { id __typename ... on Named${dirCond()} { name } ... on User${dirCond()} ${buildUserSel(2, false)} ${articlePart} }`);
+      } else if (choice === 4) {
+        let petBody = `__typename name owner { id name } ... on Dog${dirCond()} { toy { mustExist oldLabel } } ... on Cat${dirCond()} { vet { id name } }`;
+        if (chance(0.4)) {
+          fragSeq += 1;
+          const fn = `PF_${i}_${fragSeq}`;
+          fragments.push(`fragment ${fn} on Pet${maybeTags()} { name owner { id } }`);
+          petBody += ` ...${fn}${dirCond()}`;
+        }
+        roots.push(`${al}pets${dirCond()} { ${petBody} }`);
+      } else if (choice === 5) {
+        const term = pick(['a', 'b', 'GraphQL', 'zzz']);
+        fragSeq += 1;
+        const sfn = `SF_${i}_${fragSeq}`;
+        fragments.push(`fragment ${sfn} on SearchResult${maybeTags()} { __typename ... on User { id name role } ... on Article { id title tags } }`);
+        roots.push(`${al}search(term: "${term}")${dirCond()} { ...${sfn}${dirCond()} ... on Node${dirCond()} { id } }`);
+      } else if (choice === 6) {
+        const bubbleRoot = pick(['nestedBubble', 'deepBubble']);
+        roots.push(`${al}${bubbleRoot}${dirCond()} ${buildUserSel(1, true)}`);
+      } else {
+        const errField = pick(['boomNullable', 'boomListItem']);
+        roots.push(`${al}${errField}${dirCond()}`);
+      }
+    }
+
+    const bodyStr = `{ ${roots.join(' ')} } ${fragments.join(' ')}`;
+    if (bodyStr.includes('$inc')) {
+      varDefs.push(chance(0.5) ? '$inc: Boolean! = true' : '$inc: Boolean = true');
+      if (chance(0.7)) vars.inc = chance(0.65);
+    }
+    if (bodyStr.includes('$skp')) {
+      varDefs.push(chance(0.5) ? '$skp: Boolean! = false' : '$skp: Boolean = false');
+      if (chance(0.7)) vars.skp = chance(0.35);
+    }
+    if (usedLim) {
+      varDefs.push('$lim: Int = 2');
+      if (chance(0.6)) vars.lim = pick([0, 1, 2, 5]);
+    }
+    if (usedRole) {
+      varDefs.push('$role: Role = ADMIN');
+      if (chance(0.6)) vars.role = pick(['ADMIN', 'EDITOR', 'MEMBER']);
+    }
+
+    const opHeader = varDefs.length > 0
+      ? `query FuzzOp_${i}(${varDefs.join(', ')})${maybeTags()}`
+      : `query FuzzOp_${i}${maybeTags()}`;
+
+    generated.push({
+      id,
+      kind: 'exec',
+      query: `${opHeader} ${bodyStr}`.trim(),
+      variables: vars,
+    });
+  }
+  return generated;
+}
+
+const oracleSeed = Number(process.env.ORACLE_SEED ?? 20260901);
+const oracleCount = Number(process.env.ORACLE_COUNT ?? 200);
+testCases.push(...generateSeededCases(oracleSeed, oracleCount));
 
 // 1. Run all cases against graphql-js
 const jsResults = new Map();

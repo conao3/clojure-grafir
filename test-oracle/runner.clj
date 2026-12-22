@@ -69,7 +69,11 @@
 (defn- build-schema
   [mutation-counter]
   (grafir/compile-schema
-    {:types
+    {:directives
+     {:tag {:locations #{:QUERY :FIELD :FRAGMENT_SPREAD :INLINE_FRAGMENT :FRAGMENT_DEFINITION}
+            :args {:name {:type [:non-null :String]}}
+            :repeatable? true}}
+     :types
      {:Date
       {:kind :scalar
        :parse-literal (fn [node]

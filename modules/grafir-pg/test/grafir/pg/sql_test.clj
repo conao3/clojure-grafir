@@ -2,6 +2,9 @@
   (:require
     [clojure.string :as str]
     [clojure.test :refer [deftest is testing]]
+    [clojure.test.check.clojure-test :refer [defspec]]
+    [clojure.test.check.generators :as gen]
+    [clojure.test.check.properties :as prop]
     [grafir.adapter :as adapter]
     [grafir.pg.core :as pg]
     [grafir.pg.exec :as pg-exec]
@@ -449,3 +452,53 @@
                (bad-code #(sql/compile-auth-pred [:in :org_id :arg/orgs] {} (assoc opts :args {:orgs ["not-a-uuid"]})))))
         (is (= "BAD_USER_INPUT"
                (bad-code #(sql/compile-auth-pred [:in :arg/tag :tags] {} (assoc opts :args {:tag "not-a-uuid"})))))))))
+
+
+(def ^:private filter-boundary-val-gen
+  (gen/elements [false true 0 1 -1 "" "abc" "%a_" nil [] [""] ["x" "y"] [0 1] [nil]]))
+
+
+(defspec compile-filters-boundary-values-prop 100
+  (let [fspec {:active_op {:column :active :op := :pg-type :bool}
+               :active_ops {:column :active :ops #{:= :!= :is-null} :pg-type :bool}
+               :score_op {:column :score :op := :pg-type :int4}
+               :score_ops {:column :score :ops #{:= :!= :< :<= :> :>= :in :is-null} :pg-type :int4}
+               :label_op {:column :label :op := :pg-type :text}
+               :label_ilike {:column :label :op :ilike :pg-type :text}
+               :label_in {:column :label :op :in :pg-type :text}
+               :label_null {:column :label :op :is-null :pg-type :text}
+               :label_ops {:column :label :ops #{:= :!= :< :<= :> :>= :in :ilike :is-null} :pg-type :text}
+               :any_search {:columns [:label :bio] :op :ilike-any}}
+        col-types {:active :bool :score :int4 :label :text :bio :text}
+        direct-keys [:active_op :score_op :label_op :label_ilike :label_in :label_null :any_search]
+        ops-entries [[:active_ops :=] [:active_ops :!=] [:active_ops :is-null]
+                     [:score_ops :=] [:score_ops :!=] [:score_ops :<] [:score_ops :<=]
+                     [:score_ops :>] [:score_ops :>=] [:score_ops :in] [:score_ops :is-null]
+                     [:label_ops :=] [:label_ops :!=] [:label_ops :<] [:label_ops :<=]
+                     [:label_ops :>] [:label_ops :>=] [:label_ops :in] [:label_ops :ilike] [:label_ops :is-null]]]
+    (prop/for-all [dk (gen/elements direct-keys)
+                   dv filter-boundary-val-gen
+                   [ok op-kw] (gen/elements ops-entries)
+                   ov filter-boundary-val-gen]
+                  (let [check-one (fn [filter-map]
+                                    (try
+                                      (let [clauses (sql/compile-filters fspec filter-map :_t col-types)]
+                                        (and (vector? clauses)
+                                             (every? (fn [{:keys [sql params]}]
+                                                       (and (string? sql)
+                                                            (not (str/blank? sql))
+                                                            (vector? params)
+                                                            (= (count (filter #(= \? %) sql))
+                                                               (count params))))
+                                                     clauses)))
+                                      (catch clojure.lang.ExceptionInfo e
+                                        (and (true? (:grafir/public? (ex-data e)))
+                                             (= "BAD_USER_INPUT" (get-in (ex-data e) [:extensions :code]))))))]
+                    (and (check-one {dk dv})
+                         (check-one {ok {op-kw ov}})
+                         ;; Falsy scalar values false, 0, "" must never be silently dropped
+                         (= 1 (count (sql/compile-filters fspec {:active_op false} :_t col-types)))
+                         (= 1 (count (sql/compile-filters fspec {:score_op 0} :_t col-types)))
+                         (= 1 (count (sql/compile-filters fspec {:label_op ""} :_t col-types)))
+                         (= 1 (count (sql/compile-filters fspec {:label_ilike ""} :_t col-types)))
+                         (= 1 (count (sql/compile-filters fspec {:any_search ""} :_t col-types))))))))
