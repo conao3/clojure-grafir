@@ -34,10 +34,34 @@
     "DIRECTIVE_DEFINITION"})
 
 
+(def ^:private max-parse-depth
+  128)
+
+
 (defn- make-state
   [tokens]
   {:tokens tokens
-   :pos (volatile! 0)})
+   :pos (volatile! 0)
+   :depth (volatile! 0)
+   :max-depth max-parse-depth})
+
+
+(defn- enter-depth!
+  [state loc]
+  (let [d (vswap! (:depth state) inc)
+        max-d (long (:max-depth state))]
+    (when (> (long d) max-d)
+      (throw (ex-info (str "Document nesting depth " d " exceeds maximum allowed parse depth of " max-d)
+                      {:grafir/error-kind :limit
+                       :grafir/limit-kind :max-parse-depth
+                       :limit max-d
+                       :actual d
+                       :locations [loc]})))))
+
+
+(defn- exit-depth!
+  [state]
+  (vswap! (:depth state) dec))
 
 
 (defn- peek-tok
@@ -158,34 +182,42 @@
 
 (defn- parse-list-value
   [state const?]
-  (let [start-tok (expect-punct! state "[")
-        values (loop [acc (transient [])]
-                 (if (punct? (peek-tok state) "]")
-                   (persistent! acc)
-                   (recur (conj! acc (parse-value-node state const?)))))]
-    (expect-punct! state "]")
-    {:kind :list
-     :values values
-     :loc (:loc start-tok)}))
+  (let [start-tok (expect-punct! state "[")]
+    (enter-depth! state (:loc start-tok))
+    (try
+      (let [values (loop [acc (transient [])]
+                     (if (punct? (peek-tok state) "]")
+                       (persistent! acc)
+                       (recur (conj! acc (parse-value-node state const?)))))]
+        (expect-punct! state "]")
+        {:kind :list
+         :values values
+         :loc (:loc start-tok)})
+      (finally
+        (exit-depth! state)))))
 
 
 (defn- parse-object-value
   [state const?]
-  (let [start-tok (expect-punct! state "{")
-        fields (loop [acc (transient [])]
-                 (if (punct? (peek-tok state) "}")
-                   (persistent! acc)
-                   (let [name-tok (expect-name! state)
-                         _ (expect-punct! state ":")
-                         val-node (parse-value-node state const?)]
-                     (recur (conj! acc {:kind :object-field
-                                        :name (:value name-tok)
-                                        :value val-node
-                                        :loc (:loc name-tok)})))))]
-    (expect-punct! state "}")
-    {:kind :object
-     :fields fields
-     :loc (:loc start-tok)}))
+  (let [start-tok (expect-punct! state "{")]
+    (enter-depth! state (:loc start-tok))
+    (try
+      (let [fields (loop [acc (transient [])]
+                     (if (punct? (peek-tok state) "}")
+                       (persistent! acc)
+                       (let [name-tok (expect-name! state)
+                             _ (expect-punct! state ":")
+                             val-node (parse-value-node state const?)]
+                         (recur (conj! acc {:kind :object-field
+                                            :name (:value name-tok)
+                                            :value val-node
+                                            :loc (:loc name-tok)})))))]
+        (expect-punct! state "}")
+        {:kind :object
+         :fields fields
+         :loc (:loc start-tok)})
+      (finally
+        (exit-depth! state)))))
 
 
 (defn- parse-value-node
@@ -287,12 +319,16 @@
   [state]
   (let [tok (peek-tok state)
         base-type (if (punct? tok "[")
-                    (let [start-tok (advance! state)
-                          inner (parse-type-ref state)
-                          _ (expect-punct! state "]")]
-                      {:kind :list-type
-                       :type inner
-                       :loc (:loc start-tok)})
+                    (let [start-tok (advance! state)]
+                      (enter-depth! state (:loc start-tok))
+                      (try
+                        (let [inner (parse-type-ref state)
+                              _ (expect-punct! state "]")]
+                          {:kind :list-type
+                           :type inner
+                           :loc (:loc start-tok)})
+                        (finally
+                          (exit-depth! state))))
                     (let [name-tok (expect-name! state)]
                       {:kind :named-type
                        :name (:value name-tok)
@@ -360,25 +396,29 @@
 (defn- parse-selection-set
   [state]
   ;; GraphQL September 2026 allows empty selection sets `{}`.
-  (let [start-tok (expect-punct! state "{")
-        selections (loop [acc (transient [])]
-                     (if (punct? (peek-tok state) "}")
-                       (persistent! acc)
-                       (let [tok (peek-tok state)]
-                         (cond
-                           (punct? tok "...")
-                           (recur (conj! acc (parse-fragment-or-inline state)))
+  (let [start-tok (expect-punct! state "{")]
+    (enter-depth! state (:loc start-tok))
+    (try
+      (let [selections (loop [acc (transient [])]
+                         (if (punct? (peek-tok state) "}")
+                           (persistent! acc)
+                           (let [tok (peek-tok state)]
+                             (cond
+                               (punct? tok "...")
+                               (recur (conj! acc (parse-fragment-or-inline state)))
 
-                           (= (:kind tok) :name)
-                           (recur (conj! acc (parse-field state)))
+                               (= (:kind tok) :name)
+                               (recur (conj! acc (parse-field state)))
 
-                           :else
-                           (throw (syntax-error (str "Expected selection, found " (token-desc tok))
-                                                (:loc tok)))))))]
-    (expect-punct! state "}")
-    {:kind :selection-set
-     :selections selections
-     :loc (:loc start-tok)}))
+                               :else
+                               (throw (syntax-error (str "Expected selection, found " (token-desc tok))
+                                                    (:loc tok)))))))]
+        (expect-punct! state "}")
+        {:kind :selection-set
+         :selections selections
+         :loc (:loc start-tok)})
+      (finally
+        (exit-depth! state)))))
 
 
 (defn- parse-variable-definitions

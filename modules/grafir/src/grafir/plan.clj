@@ -194,8 +194,10 @@
   "Collects and merges selections from sel-set against parent-type-kw,
    evaluating @skip / @include and flattening fragment spreads."
   ([compiled-schema all-types fragments parent-type-kw sel-set coerced-vars]
-   (collect-selections compiled-schema all-types fragments parent-type-kw sel-set coerced-vars nil))
+   (collect-selections compiled-schema all-types fragments parent-type-kw sel-set coerced-vars nil nil nil))
   ([compiled-schema all-types fragments parent-type-kw sel-set coerced-vars deadline-ns]
+   (collect-selections compiled-schema all-types fragments parent-type-kw sel-set coerced-vars deadline-ns nil nil))
+  ([compiled-schema all-types fragments parent-type-kw sel-set coerced-vars deadline-ns alias-counter max-aliases]
    (let [parent-def (get all-types parent-type-kw)
          parent-concrete? (= :object (:kind parent-def))
          seen-frags (volatile! #{})]
@@ -211,38 +213,49 @@
                        acc
                        (case (:kind sel)
                          :field
-                         (let [rname (or (:alias sel) (:name sel))
-                               rkey (keyword rname)
-                               eff-type (or (peek type-conds) parent-type-kw)
-                               fdef (lookup-field-def compiled-schema all-types eff-type (:name sel))]
-                           (if-not fdef
-                             acc
-                             (let [conds (when (and (not parent-concrete?) (seq type-conds))
-                                           type-conds)
-                                   entry {:response-key rkey
-                                          :response-name rname
-                                          :field-name (keyword (:name sel))
-                                          :parent-type eff-type
-                                          :type-condition (when conds (peek conds))
-                                          :type-conditions conds
-                                          :field-def fdef
-                                          :locations (if-let [loc (:loc sel)] [loc] [])
-                                          :args (coerce-field-args compiled-schema fdef (:arguments sel) coerced-vars)
-                                          :selection-sets (if (:selection-set sel)
-                                                            [(:selection-set sel)]
-                                                            [])}
-                                   ;; Merge key: for concrete parent, merge by response-key;
-                                   ;; for abstract parent, merge by [response-key type-conditions]
-                                   mkey (if parent-concrete?
-                                          rkey
-                                          [rkey conds])]
-                               (if-let [idx (get (:index acc) mkey)]
-                                 (-> acc
-                                     (update-in [:items idx :selection-sets] into (:selection-sets entry))
-                                     (update-in [:items idx :locations] into (:locations entry)))
-                                 (-> acc
-                                     (update :items conj entry)
-                                     (assoc-in [:index mkey] (count (:items acc))))))))
+                         (do
+                           (when (and (:alias sel) alias-counter max-aliases)
+                             (let [cnt (vswap! alias-counter inc)]
+                               (when (> (long cnt) (long max-aliases))
+                                 (throw (ex-info (str "Alias count exceeds maximum allowed limit of " max-aliases)
+                                                 {:grafir/error-kind :limit
+                                                  :grafir/limit-kind :max-aliases
+                                                  :grafir/public? true
+                                                  :limit max-aliases
+                                                  :actual cnt
+                                                  :locations (if-let [loc (:loc sel)] [loc] [])})))))
+                           (let [rname (or (:alias sel) (:name sel))
+                                 rkey (keyword rname)
+                                 eff-type (or (peek type-conds) parent-type-kw)
+                                 fdef (lookup-field-def compiled-schema all-types eff-type (:name sel))]
+                             (if-not fdef
+                               acc
+                               (let [conds (when (and (not parent-concrete?) (seq type-conds))
+                                             type-conds)
+                                     entry {:response-key rkey
+                                            :response-name rname
+                                            :field-name (keyword (:name sel))
+                                            :parent-type eff-type
+                                            :type-condition (when conds (peek conds))
+                                            :type-conditions conds
+                                            :field-def fdef
+                                            :locations (if-let [loc (:loc sel)] [loc] [])
+                                            :args (coerce-field-args compiled-schema fdef (:arguments sel) coerced-vars)
+                                            :selection-sets (if (:selection-set sel)
+                                                              [(:selection-set sel)]
+                                                              [])}
+                                     ;; Merge key: for concrete parent, merge by response-key;
+                                     ;; for abstract parent, merge by [response-key type-conditions]
+                                     mkey (if parent-concrete?
+                                            rkey
+                                            [rkey conds])]
+                                 (if-let [idx (get (:index acc) mkey)]
+                                   (-> acc
+                                       (update-in [:items idx :selection-sets] into (:selection-sets entry))
+                                       (update-in [:items idx :locations] into (:locations entry)))
+                                   (-> acc
+                                       (update :items conj entry)
+                                       (assoc-in [:index mkey] (count (:items acc)))))))))
 
                          :inline-fragment
                          (let [tc (some-> (:type-condition sel) keyword)
@@ -500,7 +513,9 @@
                                   (contains? #{:object :interface :union} (:kind target-type-def)))
                          (let [combined-ss {:kind :selection-set
                                             :selections (vec (mapcat :selections selection-sets))}
-                               sub-sels (collect-selections schema all-types fragments named-type combined-ss (:coerced-vars pstate) (:deadline-ns pstate))]
+                               sub-sels (collect-selections schema all-types fragments named-type combined-ss
+                                                            (:coerced-vars pstate) (:deadline-ns pstate)
+                                                            (:alias-counter pstate) (:max-aliases pstate))]
                            (plan-selection-set pstate named-type sub-sels field-depth
                                                (or step-id parent-step-id) field-path)))
               ;; Inject any parent keys required by child adapter steps into sub-plan's shape fields
@@ -752,7 +767,13 @@
          fragments (if (and trusted? (contains? query-or-ast :trusted/fragments))
                      (:trusted/fragments query-or-ast)
                      (document-fragments doc))
-         root-sels (collect-selections compiled-schema all-types fragments root-type-kw (:selection-set op) coerced-vars eff-deadline)
+         alias-counter (volatile! 0)
+         eff-max-aliases (if (contains? limits :max-aliases)
+                           (:max-aliases limits)
+                           (if trusted? 4096 (:max-aliases validate/default-opts)))
+         root-sels (collect-selections compiled-schema all-types fragments root-type-kw
+                                       (:selection-set op) coerced-vars eff-deadline
+                                       alias-counter eff-max-aliases)
          pstate {:schema compiled-schema
                  :all-types all-types
                  :fragments fragments
@@ -760,6 +781,8 @@
                  :coerced-vars coerced-vars
                  :op-type op-type
                  :deadline-ns eff-deadline
+                 :alias-counter alias-counter
+                 :max-aliases eff-max-aliases
                  :steps (volatile! [])
                  :auth-predicates (volatile! [])
                  :root-denied? (volatile! false)

@@ -220,3 +220,59 @@
         (is (thrown-with-msg?
               clojure.lang.ExceptionInfo #"Execution timed out"
               (plan/explain test-schema doc {:deadline-ns expired})))))))
+
+
+(deftest fragment-alias-amplification-and-depth-cutoff-test
+  (testing "same-depth multiple fragment spreads count all expanded aliases"
+    (let [q (str "query {\n"
+                 "  u1: user(id: \"1\") { ...F }\n"
+                 "  u2: user(id: \"2\") { ...F }\n"
+                 "}\n"
+                 "fragment F on User { a1: id a2: name }")]
+      (is (= [] (validate-str q {:max-aliases 6})))
+      (let [errs (validate-str q {:max-aliases 5})]
+        (is (seq errs))
+        (is (some #(str/includes? (:message %) "Alias count exceeds") errs)))))
+
+  (testing "30-level fragment doubling DAG with alias in leaf fragment exceeds :max-aliases"
+    (let [q (str "query { ...F30 }\n"
+                 "fragment F0 on Query { a: __typename }\n"
+                 (str/join "\n"
+                           (for [i (range 1 31)]
+                             (str "fragment F" i " on Query { ...F" (dec i) " ...F" (dec i) " }"))))
+          errs (validate-str q {:max-aliases 64})]
+      (is (seq errs))
+      (is (some #(str/includes? (:message %) "Alias count exceeds") errs))))
+
+  (testing "validate-selection-set! stops recursing past :max-depth on deep AST"
+    (let [leaf {:kind :selection-set
+                :selections [{:kind :field :name "unknownBeyondMaxDepth" :arguments [] :directives [] :loc {:line 1 :column 1}}]}
+          deep-sel (reduce (fn [sub _]
+                             {:kind :selection-set
+                              :selections [{:kind :field
+                                            :name "friends"
+                                            :arguments []
+                                            :directives []
+                                            :selection-set sub
+                                            :loc {:line 1 :column 1}}]})
+                           leaf
+                           (range 200))
+          doc {:kind :document
+               :definitions [{:kind :operation-definition
+                              :operation :query
+                              :name nil
+                              :variable-definitions []
+                              :directives []
+                              :selection-set {:kind :selection-set
+                                              :selections [{:kind :field
+                                                            :name "user"
+                                                            :arguments [{:kind :argument
+                                                                         :name "id"
+                                                                         :value {:kind :string :value "1" :loc {:line 1 :column 1}}
+                                                                         :loc {:line 1 :column 1}}]
+                                                            :directives []
+                                                            :selection-set deep-sel
+                                                            :loc {:line 1 :column 1}}]}}]}
+          errs (validate/validate-document test-schema doc {:max-depth 3})]
+      (is (= 1 (count errs)))
+      (is (str/includes? (:message (first errs)) "exceeds maximum allowed depth")))))

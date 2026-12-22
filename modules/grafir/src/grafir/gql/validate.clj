@@ -78,7 +78,8 @@
      :errors (volatile! [])
      :alias-count (volatile! 0)
      :alias-limit-reported? (volatile! false)
-     :fragments (volatile! {})}))
+     :fragments (volatile! {})
+     :frag-alias-counts (volatile! {})}))
 
 
 (defn- add-error!
@@ -587,14 +588,84 @@
 ;; Selection Set Validation (with depth & alias limits)
 ;; ---------------------------------------------------------------------------
 
+(defn- saturating-add
+  ^long [^long cap ^long a ^long b]
+  (let [rem (- cap a)]
+    (if (<= rem b)
+      cap
+      (+ a b))))
+
+
+(defn- alias-cap
+  ^long [max-aliases]
+  (if max-aliases
+    (let [m (long max-aliases)]
+      (if (= m Long/MAX_VALUE) Long/MAX_VALUE (inc m)))
+    Long/MAX_VALUE))
+
+
+(defn- compute-fragment-alias-counts
+  [fragments max-aliases]
+  (let [cap (alias-cap max-aliases)
+        memo (volatile! {})]
+    (letfn [(count-sel-set
+              [ss visiting]
+              (if-not ss
+                0
+                (reduce
+                  (fn [^long acc sel]
+                    (case (:kind sel)
+                      :field
+                      (let [self (if (:alias sel) 1 0)
+                            sub (count-sel-set (:selection-set sel) visiting)]
+                        (saturating-add cap acc (saturating-add cap self sub)))
+
+                      :inline-fragment
+                      (saturating-add cap acc (count-sel-set (:selection-set sel) visiting))
+
+                      :fragment-spread
+                      (saturating-add cap acc (count-frag (:name sel) visiting))
+
+                      acc))
+                  0
+                  (:selections ss))))
+            (count-frag
+              [fname visiting]
+              (cond
+                (contains? @memo fname) (long (get @memo fname))
+                (contains? visiting fname) 0
+                :else
+                (let [cnt (if-let [fdef (get fragments fname)]
+                            (count-sel-set (:selection-set fdef) (conj visiting fname))
+                            0)]
+                  (vswap! memo assoc fname cnt)
+                  cnt)))]
+      (doseq [fname (keys fragments)]
+        (count-frag fname #{}))
+      @memo)))
+
+
+(defn- record-aliases!
+  [vctx ^long delta loc]
+  (when (pos? delta)
+    (let [max-aliases (:max-aliases vctx)
+          cap (alias-cap max-aliases)
+          cnt (vswap! (:alias-count vctx) #(saturating-add cap (long %) delta))]
+      (when (and max-aliases (> (long cnt) (long max-aliases))
+                 (not @(:alias-limit-reported? vctx)))
+        (vreset! (:alias-limit-reported? vctx) true)
+        (add-error! vctx
+                    (str "Alias count exceeds maximum allowed limit of " max-aliases)
+                    loc)))))
+
+
 (defn- validate-selection-set!
   [vctx parent-type-kw sel-set depth visited-frags validated-frags var-usages used-frags]
   (when sel-set
     (check-deadline! (:deadline-ns vctx))
     (let [fragments @(:fragments vctx)
           all-types (:all-types vctx)
-          max-depth (:max-depth vctx)
-          max-aliases (:max-aliases vctx)]
+          max-depth (:max-depth vctx)]
       (validate-overlapping-fields! vctx parent-type-kw sel-set)
       (doseq [sel (:selections sel-set)]
         (check-deadline! (:deadline-ns vctx))
@@ -602,19 +673,14 @@
           :field
           (let [fname (:name sel)
                 floc (:loc sel)
-                next-depth (inc (long depth))]
-            (when (and max-depth (> next-depth (long max-depth)))
+                next-depth (inc (long depth))
+                depth-exceeded? (and max-depth (> next-depth (long max-depth)))]
+            (when depth-exceeded?
               (add-error! vctx
                           (str "Query depth " next-depth " exceeds maximum allowed depth of " max-depth)
                           floc))
             (when (:alias sel)
-              (let [cnt (vswap! (:alias-count vctx) inc)]
-                (when (and max-aliases (> cnt (long max-aliases))
-                           (not @(:alias-limit-reported? vctx)))
-                  (vreset! (:alias-limit-reported? vctx) true)
-                  (add-error! vctx
-                              (str "Alias count exceeds maximum allowed limit of " max-aliases)
-                              floc))))
+              (record-aliases! vctx 1 floc))
             (validate-directives! vctx (:directives sel) :FIELD var-usages)
             (if-let [fdef (when-not (introspection-disabled-field? vctx parent-type-kw fname)
                             (lookup-field vctx parent-type-kw fname))]
@@ -635,7 +701,8 @@
 
                     (composite-kind? return-kind)
                     (if sub-sel
-                      (validate-selection-set! vctx return-named sub-sel next-depth visited-frags validated-frags var-usages used-frags)
+                      (when-not depth-exceeded?
+                        (validate-selection-set! vctx return-named sub-sel next-depth visited-frags validated-frags var-usages used-frags))
                       (add-error! vctx
                                   (str "Field '" fname "' of type '" (name return-named)
                                        "' must have a selection of subfields")
@@ -692,11 +759,13 @@
                                        (name parent-type-kw) "' can never be of type '" (:type-condition frag) "'")
                                   sloc))
                     (let [cache-key [fname depth]]
-                      (when (and (not (contains? visited-frags fname))
-                                 (not (contains? @validated-frags cache-key)))
-                        (vswap! validated-frags conj cache-key)
-                        (validate-selection-set! vctx frag-type-kw (:selection-set frag) depth
-                                                 (conj visited-frags fname) validated-frags var-usages used-frags))))))
+                      (when-not (contains? visited-frags fname)
+                        (if (contains? @validated-frags cache-key)
+                          (record-aliases! vctx (long (get @(:frag-alias-counts vctx) fname 0)) sloc)
+                          (do
+                            (vswap! validated-frags conj cache-key)
+                            (validate-selection-set! vctx frag-type-kw (:selection-set frag) depth
+                                                     (conj visited-frags fname) validated-frags var-usages used-frags))))))))
               (add-error! vctx (str "Unknown fragment '" fname "'") sloc)))
 
           nil)))))
@@ -831,6 +900,8 @@
              (add-error! vctx (str "Document contains non-executable definition (" (name (:kind d)) ")") (:loc d))))
 
          (vreset! (:fragments vctx) @frag-map)
+         (vreset! (:frag-alias-counts vctx)
+                  (compute-fragment-alias-counts @frag-map (:max-aliases vctx)))
 
          ;; Lone anonymous operation
          (let [ops @operations]

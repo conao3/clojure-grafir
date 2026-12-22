@@ -240,3 +240,36 @@
       (is (some? ex))
       (is (= :syntax (:grafir/error-kind (ex-data ex))))
       (is (= [{:line 2 :column 12}] (:locations (ex-data ex)))))))
+
+
+(deftest parser-nesting-depth-limit-test
+  (let [high-lexer-limits {:max-tokens 50000 :max-doc-bytes 262144}
+        deep-selection (str (apply str (repeat 4000 "{a"))
+                            (apply str (repeat 4000 "}")))
+        deep-list-val (str "{ a(x: "
+                           (apply str (repeat 4000 "["))
+                           "1"
+                           (apply str (repeat 4000 "]"))
+                           ") }")
+        deep-object-val (str "{ a(x: "
+                             (apply str (repeat 2000 "{k:"))
+                             "1"
+                             (apply str (repeat 2000 "}"))
+                             ") }")
+        deep-type-ref (str "query($v: "
+                           (apply str (repeat 4000 "["))
+                           "Int"
+                           (apply str (repeat 4000 "]"))
+                           ") { a }")]
+    (doseq [[label doc] [["selection-set" deep-selection]
+                         ["list-value" deep-list-val]
+                         ["object-value" deep-object-val]
+                         ["type-ref" deep-type-ref]]]
+      (testing (str "rejects deeply nested " label " with :limit before StackOverflowError")
+        (let [ex (try
+                   (parser/parse-document doc high-lexer-limits)
+                   nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+          (is (some? ex) (str "Expected limit ex-info for " label))
+          (is (= :limit (:grafir/error-kind (ex-data ex))))
+          (is (= :max-parse-depth (:grafir/limit-kind (ex-data ex)))))))))
