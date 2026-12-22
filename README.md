@@ -20,6 +20,10 @@ grafir is a GraphQL engine for JVM Clojure that compiles each query or mutation 
 
 [Open the online Playground](https://deva.conao3.com/grafir/playground) to compare eight recorded runs in your browser, or start the [local Playground](docs/playground.md) with `make playground` to edit queries against a live schema.
 
+<p align="center">
+  <img src="docs/assets/playground.png" alt="grafir Playground inspecting the SummitLeaderboard execution plan, JSON response, and offline PostgreSQL preview" width="880">
+</p>
+
 [Try it offline](#try-it-offline) | [Installation](#installation) | [Run a query](#run-a-query) | [Mastering grafir](https://deva.conao3.com/grafir/)
 
 ## Try it offline

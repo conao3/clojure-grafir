@@ -13,7 +13,6 @@
     <div class="shell masthead-inner">
       <a href="/" class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>grafir</a>
       <span class="masthead-description">GraphQL execution workbench</span>
-      <span class="local"><span aria-hidden="true"></span>Loopback only</span>
     </div>
   </header>
   <main class="shell">
@@ -59,9 +58,9 @@
       <section class="panel plan-panel" aria-labelledby="plan-title">
         <div class="panel-header"><h2 id="plan-title">Execution plan</h2><span id="auth" class="pill" hidden></span></div>
         <div class="metrics">
-          <div><span>Cost bound</span><strong id="cost">—</strong></div>
-          <div><span>Score loader calls</span><strong id="calls">—</strong></div>
-          <div><span>Analysis time</span><strong id="time">—</strong></div>
+          <div><span>Cost bound</span><strong id="cost">-</strong></div>
+          <div><span>Score loader calls</span><strong id="calls">-</strong></div>
+          <div><span>Analysis time</span><strong id="time">-</strong></div>
         </div>
         <div id="plan" class="plan-content" tabindex="0" aria-label="Planned fields and measured resolver calls"></div>
       </section>
@@ -70,7 +69,7 @@
         <pre class="output" tabindex="0"><code id="response">Run a query to see the response.</code></pre>
       </section>
       <section class="panel sql-panel" aria-labelledby="sql-title">
-        <div class="panel-header"><h2 id="sql-title">PostgreSQL preview</h2><span class="pill">Offline</span></div>
+        <div class="panel-header"><h2 id="sql-title">PostgreSQL preview</h2></div>
         <p class="sql-note">SQL is compiled against a matching schema. Score batching applies to the in-memory run.</p>
         <div id="sql" class="sql-content" tabindex="0" aria-label="Generated SQL and bound parameters"></div>
       </section>

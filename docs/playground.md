@@ -8,9 +8,11 @@ clojure -M playground/server.clj
 
 Open [the local playground](http://127.0.0.1:8765/) in your browser. Inside the Nix development shell, run `nix develop -c clojure -M playground/server.clj`. Pass a port number after the script path if `8765` is busy, or pass `0` to let the server pick a free port and print the URL.
 
+![grafir Playground running SummitLeaderboard](assets/playground.png)
+
 ## Explore the leaderboard
 
-Edit the GraphQL query and select **Run query**, or press **Ctrl+Enter** or **⌘+Enter**. Picking an item from the example menu loads and runs that query, and toggling any execution option reruns the current editor text.
+Edit the GraphQL query and select **Run query**, or press **Ctrl+Enter** or **⌘+Enter**. Picking an item from the example menu loads and runs that query, and toggling any execution option reruns the current editor text. The selected `example` and `batch`, `nonNull`, and `staff` toggles stay synchronized with the page URL query string so reloading or sharing a local link restores the same preset and options (invalid parameters fall back to the defaults).
 
 The demo schema exposes `players(league: String!, limit: Int): [Player]` over two sample leagues, `"summit"` and `"coast"`. Each player carries `id: ID!`, `name: String!`, `score: Int`, and `privateNote: String`. Supply variable values as GraphQL operation defaults.
 

@@ -26,11 +26,19 @@ const examples = {
 }`
 };
 
+const defaultExample = "summit";
+const defaultOptions = {
+  batch: true,
+  nonNull: false,
+  staff: false
+};
+
 const byId = (id) => document.getElementById(id);
 const query = byId("query");
 const lines = byId("lines");
 const example = byId("example");
 const options = ["batch", "nonNull", "staff"].map(byId);
+const runButton = byId("run");
 const status = byId("status");
 let activeRequest;
 
@@ -59,6 +67,37 @@ function updateLines() {
   lines.scrollTop = query.scrollTop;
 }
 
+function readStateFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const rawExample = params.get("example");
+  example.value = rawExample && Object.hasOwn(examples, rawExample) ? rawExample : defaultExample;
+  for (const input of options) {
+    const raw = params.get(input.id);
+    input.checked = raw === "1" ? true : raw === "0" ? false : defaultOptions[input.id];
+  }
+  query.value = examples[example.value];
+  query.scrollTop = 0;
+  query.scrollLeft = 0;
+  updateLines();
+}
+
+function syncStateToUrl() {
+  const params = new URLSearchParams();
+  if (example.value !== defaultExample) {
+    params.set("example", example.value);
+  }
+  for (const input of options) {
+    if (input.checked !== defaultOptions[input.id]) {
+      params.set(input.id, input.checked ? "1" : "0");
+    }
+  }
+  const qs = params.toString();
+  const nextUrl = window.location.pathname + (qs ? "?" + qs : "") + window.location.hash;
+  if (nextUrl !== window.location.pathname + window.location.search + window.location.hash) {
+    window.history.replaceState(null, "", nextUrl);
+  }
+}
+
 function pathText(path) {
   return path.reduce((text, part) => part === "*" ? text + "[*]" : text + "." + part, "").slice(1);
 }
@@ -72,14 +111,14 @@ function duration(ns) {
 function renderPlan(report, steps, elapsed) {
   const panel = byId("plan");
   panel.replaceChildren();
-  byId("cost").textContent = report?.["cost-bound"] ?? "—";
-  byId("time").textContent = elapsed === undefined ? "—" : duration(elapsed);
+  byId("cost").textContent = report?.["cost-bound"] ?? "-";
+  byId("time").textContent = elapsed === undefined ? "-" : duration(elapsed);
   const measured = new Map(steps.map((row) => [row["step-id"], row]));
   const scoreFields = report?.fields.filter((row) => row.field.join(".") === "Player.score") ?? [];
   const scoreSteps = new Set(scoreFields.map((row) => row["step/id"]));
   byId("calls").textContent = scoreFields.length
     ? Array.from(scoreSteps).reduce((total, id) => total + (measured.get(id)?.calls ?? 0), 0)
-    : "—";
+    : "-";
   const auth = report?.checks.some((check) => check.static === "dynamic") ? "per record" : report?.authorization;
   pill("auth", auth ? "Auth: " + auth : "", auth === "denied");
   if (!report?.fields.length) {
@@ -108,7 +147,7 @@ function renderPlan(report, steps, elapsed) {
     const metric = measured.get(field["step/id"]);
     const work = row.insertCell();
     if (!metric) {
-      work.textContent = "—";
+      work.textContent = "-";
       continue;
     }
     work.textContent = metric.calls + (metric.calls === 1 ? " call" : " calls");
@@ -187,6 +226,7 @@ async function run() {
   activeRequest?.abort();
   const request = new AbortController();
   activeRequest = request;
+  runButton.setAttribute("aria-busy", "true");
   setStatus("Running…");
   const settings = new URLSearchParams(options.map((input) => [input.id, input.checked ? "1" : "0"]));
 
@@ -213,7 +253,10 @@ async function run() {
     renderSql(null);
     setStatus("Request failed", true);
   } finally {
-    if (activeRequest === request) activeRequest = undefined;
+    if (activeRequest === request) {
+      activeRequest = undefined;
+      runButton.removeAttribute("aria-busy");
+    }
   }
 }
 
@@ -222,6 +265,7 @@ function loadExample() {
   query.scrollTop = 0;
   query.scrollLeft = 0;
   updateLines();
+  syncStateToUrl();
   run();
 }
 
@@ -229,16 +273,28 @@ query.addEventListener("input", () => {
   updateLines();
   activeRequest?.abort();
   activeRequest = undefined;
-  setStatus("Query edited", true);
+  runButton.removeAttribute("aria-busy");
+  setStatus("Query edited", false);
 });
 query.addEventListener("scroll", () => { lines.scrollTop = query.scrollTop; });
 example.addEventListener("change", loadExample);
-for (const input of options) input.addEventListener("change", run);
-byId("run").addEventListener("click", run);
+for (const input of options) {
+  input.addEventListener("change", () => {
+    syncStateToUrl();
+    run();
+  });
+}
+runButton.addEventListener("click", run);
+window.addEventListener("popstate", () => {
+  readStateFromUrl();
+  run();
+});
 document.addEventListener("keydown", (event) => {
   if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
     event.preventDefault();
     run();
   }
 });
-loadExample();
+readStateFromUrl();
+syncStateToUrl();
+run();
