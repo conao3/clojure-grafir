@@ -517,20 +517,23 @@
           :inline-fragment
           (let [next-type (if-let [tc (:type-condition sel)]
                             (keyword tc)
-                            parent-type-kw)]
-            (into acc (collect-fields-for-merge vctx next-type (:selection-set sel) seen-frags)))
+                            parent-type-kw)
+                next-tdef (lookup-type vctx next-type)]
+            (if (and next-tdef (composite-kind? (:kind next-tdef)))
+              (into acc (collect-fields-for-merge vctx next-type (:selection-set sel) seen-frags))
+              acc))
 
           :fragment-spread
           (let [fname (:name sel)]
             (if (contains? @seen-frags fname)
               acc
               (if-let [frag (get fragments fname)]
-                (do
+                (let [next-type (keyword (:type-condition frag))
+                      next-tdef (lookup-type vctx next-type)]
                   (vswap! seen-frags conj fname)
-                  (into acc (collect-fields-for-merge vctx
-                                                      (keyword (:type-condition frag))
-                                                      (:selection-set frag)
-                                                      seen-frags)))
+                  (if (and next-tdef (composite-kind? (:kind next-tdef)))
+                    (into acc (collect-fields-for-merge vctx next-type (:selection-set frag) seen-frags))
+                    acc))
                 acc)))
 
           acc))
@@ -556,14 +559,58 @@
                  (conj! acc (assoc entry :norm-args norm-args))))))))
 
 
-(defn- validate-overlapping-fields!
-  [vctx parent-type-kw sel-set]
-  (when sel-set
-    (let [deadline-ns (:deadline-ns vctx)]
-      (check-deadline! deadline-ns)
-      (let [entries (collect-fields-for-merge vctx parent-type-kw sel-set (volatile! #{}))
+(defn- make-merge-state
+  []
+  {:sel-ids (java.util.IdentityHashMap.)
+   :visited (volatile! #{})})
+
+
+(defn- sel-set-id!
+  [^java.util.IdentityHashMap sel-ids sel-set]
+  (or (.get sel-ids sel-set)
+      (let [id (Integer/valueOf (inc (.size sel-ids)))]
+        (.put sel-ids sel-set id)
+        id)))
+
+
+(defn- dedupe-parent-sel-pairs
+  [^java.util.IdentityHashMap sel-ids pairs]
+  (loop [remaining pairs
+         seen #{}
+         deduped (transient [])
+         key-vec (transient [])]
+    (if (empty? remaining)
+      [(persistent! deduped) (persistent! key-vec)]
+      (let [[pt ss :as pair] (first remaining)]
+        (if (or (nil? ss) (empty? (:selections ss)))
+          (recur (rest remaining) seen deduped key-vec)
+          (let [k [pt (sel-set-id! sel-ids ss)]]
+            (if (contains? seen k)
+              (recur (rest remaining) seen deduped key-vec)
+              (recur (rest remaining)
+                     (conj seen k)
+                     (conj! deduped pair)
+                     (conj! key-vec k)))))))))
+
+
+(defn- validate-overlapping-fields-pairs!
+  [vctx parent-sel-pairs ^long depth merge-state]
+  (let [deadline-ns (:deadline-ns vctx)
+        _ (check-deadline! deadline-ns)
+        [deduped key-vec] (dedupe-parent-sel-pairs (:sel-ids merge-state) parent-sel-pairs)]
+    (when (and (seq deduped)
+               (not (contains? @(:visited merge-state) key-vec)))
+      (vswap! (:visited merge-state) conj key-vec)
+      (let [seen-frags (volatile! #{})
+            entries (reduce (fn [acc [pt ss]]
+                              (into acc (collect-fields-for-merge vctx pt ss seen-frags)))
+                            []
+                            deduped)
             grouped (group-by :response-name entries)
-            all-types (:all-types vctx)]
+            all-types (:all-types vctx)
+            max-depth (:max-depth vctx)
+            next-depth (inc depth)
+            depth-exceeded? (and max-depth (> next-depth (long max-depth)))]
         (doseq [[rname group] grouped
                 :when (> (count group) 1)]
           (let [unique-group (dedupe-merge-group deadline-ns group)
@@ -602,17 +649,27 @@
                             (add-error! vctx
                                         (str "Fields '" rname "' conflict because they have differing arguments")
                                         (:loc fb))))))))))))
-        ;; Recursively check merged sub-selection sets for each response group
-        (doseq [[_ group] grouped]
-          (let [sub-sels (keep (fn [{:keys [field field-def]}]
-                                 (when (and field-def (:selection-set field))
-                                   [(schema/unwrap-type (:type field-def)) (:selection-set field)]))
-                               group)]
-            (when (> (count sub-sels) 1)
-              (let [merged-selections (vec (mapcat (comp :selections second) sub-sels))
-                    first-type (ffirst sub-sels)]
-                (validate-overlapping-fields! vctx first-type {:kind :selection-set
-                                                               :selections merged-selections})))))))))
+        ;; Recursively check merged sub-selection sets preserving each selection set's parent type
+        (when-not depth-exceeded?
+          (doseq [[_ group] grouped]
+            (let [sub-sels (into []
+                                 (keep (fn [{:keys [field field-def]}]
+                                         (when (and field-def (:selection-set field))
+                                           (let [ret-type (schema/unwrap-type (:type field-def))
+                                                 ret-def (get all-types ret-type)]
+                                             (when (and ret-def (composite-kind? (:kind ret-def)))
+                                               [ret-type (:selection-set field)])))))
+                                 group)]
+              (when (seq sub-sels)
+                (validate-overlapping-fields-pairs! vctx sub-sels next-depth merge-state)))))))))
+
+
+(defn- validate-overlapping-fields!
+  ([vctx parent-type-kw sel-set]
+   (validate-overlapping-fields! vctx parent-type-kw sel-set (make-merge-state)))
+  ([vctx parent-type-kw sel-set merge-state]
+   (when sel-set
+     (validate-overlapping-fields-pairs! vctx [[parent-type-kw sel-set]] 0 merge-state))))
 
 
 ;; ---------------------------------------------------------------------------
@@ -697,7 +754,6 @@
     (let [fragments @(:fragments vctx)
           all-types (:all-types vctx)
           max-depth (:max-depth vctx)]
-      (validate-overlapping-fields! vctx parent-type-kw sel-set)
       (doseq [sel (:selections sel-set)]
         (check-deadline! (:deadline-ns vctx))
         (case (:kind sel)
@@ -860,7 +916,9 @@
         (validate-directives! vctx (:directives op) (op-directive-location op-type) var-usages)
         ;; Validate selection set against root type
         (if-let [root-type (op-root-type (:schema vctx) op-type)]
-          (validate-selection-set! vctx root-type (:selection-set op) 0 #{} (volatile! #{}) var-usages used-frags)
+          (do
+            (validate-overlapping-fields! vctx root-type (:selection-set op))
+            (validate-selection-set! vctx root-type (:selection-set op) 0 #{} (volatile! #{}) var-usages used-frags))
           (add-error! vctx (str "Schema is not configured for " (name op-type) " operations") op-loc))
         ;; Check all variable uses defined & in allowed positions
         (let [defined @var-defs
@@ -956,14 +1014,35 @@
          (validate-fragment-cycles! vctx @fragments)
 
          ;; Validate each operation and track used fragments
-         (let [used-frags (volatile! #{})]
+         (let [used-frags (volatile! #{})
+               unused-validated-frags (volatile! #{})
+               unused-merge-state (make-merge-state)]
            (doseq [op @operations]
              (validate-operation! vctx op used-frags))
 
            ;; Unused fragments & standalone validation of unused fragments
            (doseq [fdef @fragments]
-             (when-not (contains? @used-frags (:name fdef))
-               (add-error! vctx (str "Fragment '" (:name fdef) "' is never used") (:loc fdef))))))
+             (let [fname (:name fdef)]
+               (when-not (contains? @used-frags fname)
+                 (add-error! vctx (str "Fragment '" fname "' is never used") (:loc fdef))
+                 (let [frag-type-kw (keyword (:type-condition fdef))
+                       frag-tdef (lookup-type vctx frag-type-kw)
+                       cache-key [fname 0]]
+                   (when (and frag-tdef
+                              (composite-kind? (:kind frag-tdef))
+                              (not (contains? @unused-validated-frags cache-key)))
+                     (vreset! (:alias-count vctx) 0)
+                     (vreset! (:alias-limit-reported? vctx) false)
+                     (vswap! unused-validated-frags conj cache-key)
+                     (validate-overlapping-fields! vctx frag-type-kw (:selection-set fdef) unused-merge-state)
+                     (validate-selection-set! vctx
+                                              frag-type-kw
+                                              (:selection-set fdef)
+                                              0
+                                              #{fname}
+                                              unused-validated-frags
+                                              (volatile! [])
+                                              nil))))))))
 
        (catch clojure.lang.ExceptionInfo e
          (when-not (:grafir/max-errors-reached (ex-data e))

@@ -315,3 +315,50 @@
       (is (thrown-with-msg?
             clojure.lang.ExceptionInfo #"Execution timed out"
             (validate/validate-document test-schema doc {:deadline-ns (- (System/nanoTime) 1000000)}))))))
+
+
+(deftest heterogeneous-merge-and-unused-fragment-test
+  (let [hetero-schema
+        (schema/compile-schema
+          {:auth-mode :permissive
+           :types {:Human {:kind :object
+                           :fields {:name {:type :String}
+                                    :handle {:type [:non-null :String]}}}
+                   :Alien {:kind :object
+                           :fields {:age {:type :Int}
+                                    :codename {:type [:non-null :String]}}}
+                   :Pet {:kind :interface
+                         :fields {:petName {:type [:non-null :String]}}}
+                   :Dog {:kind :object
+                         :interfaces [:Pet]
+                         :fields {:petName {:type [:non-null :String]}
+                                  :rel {:type :Human}}}
+                   :Cat {:kind :object
+                         :interfaces [:Pet]
+                         :fields {:petName {:type [:non-null :String]}
+                                  :rel {:type :Alien}}}
+                   :Query {:fields {:pet {:type :Pet}}}}})]
+    (testing "detects conflicting leaf types across heterogeneous composite sub-selections"
+      (let [q "{ pet { ... on Dog { rel { v: name } } ... on Cat { rel { v: age } } } }"
+            errs (validate/validate-document hetero-schema (parser/parse-document q))]
+        (is (seq errs))
+        (is (some #(str/includes? (:message %) "Fields 'v' conflict because they return conflicting types") errs))))
+
+    (testing "allows compatible leaf types with different field names on distinct concrete object parents"
+      (let [q "{ pet { ... on Dog { rel { v: handle } } ... on Cat { rel { v: codename } } } }"
+            errs (validate/validate-document hetero-schema (parser/parse-document q))]
+        (is (= [] errs)))))
+
+  (testing "reports unknown fields, bad arguments, and merge conflicts inside unused fragments"
+    (let [q (str "query { user(id: \"1\") { id } }\n"
+                 "fragment UnusedBad on User {\n"
+                 "  doesNotExist\n"
+                 "  friends(unknownArg: 1) { id }\n"
+                 "  dup: id\n"
+                 "  dup: age\n"
+                 "}")
+          errs (validate-str q)]
+      (is (some #(str/includes? (:message %) "Fragment 'UnusedBad' is never used") errs))
+      (is (some #(str/includes? (:message %) "Cannot query field 'doesNotExist' on type 'User'") errs))
+      (is (some #(str/includes? (:message %) "Unknown argument 'unknownArg' on User.friends") errs))
+      (is (some #(str/includes? (:message %) "Fields 'dup' conflict") errs)))))

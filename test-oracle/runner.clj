@@ -62,8 +62,8 @@
 
 
 (def ^:private pets-data
-  [{:__typename "Dog" :name "Rex" :owner-id "u-alice"}
-   {:__typename "Cat" :name "Mittens" :owner-id "u-bob"}])
+  [{:__typename "Dog" :name "Rex" :owner-id "u-alice" :toy {:mustExist "squeaker" :oldLabel "bone"}}
+   {:__typename "Cat" :name "Mittens" :owner-id "u-bob" :vet-id "u-alice"}])
 
 
 (defn- build-schema
@@ -155,7 +155,8 @@
        :fields {:name {:type [:non-null :String]}
                 :owner {:type [:non-null :User]
                         :resolve (fn [_ _ p]
-                                   (get users-data (:owner-id p)))}}}
+                                   (get users-data (:owner-id p)))}
+                :toy {:type :BrokenBox}}}
 
       :Cat
       {:kind :object
@@ -163,7 +164,11 @@
        :fields {:name {:type [:non-null :String]}
                 :owner {:type [:non-null :User]
                         :resolve (fn [_ _ p]
-                                   (get users-data (:owner-id p)))}}}
+                                   (get users-data (:owner-id p)))}
+                :vet {:type :User
+                      :resolve (fn [_ _ p]
+                                 (when-let [vid (:vet-id p)]
+                                   (get users-data vid)))}}}
 
       :UserFilter
       {:kind :input-object

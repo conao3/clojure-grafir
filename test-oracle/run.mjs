@@ -80,8 +80,8 @@ const articlesData = {
 };
 
 const petsData = [
-  { __typename: 'Dog', name: 'Rex', ownerId: 'u-alice' },
-  { __typename: 'Cat', name: 'Mittens', ownerId: 'u-bob' },
+  { __typename: 'Dog', name: 'Rex', ownerId: 'u-alice', toy: { mustExist: 'squeaker', oldLabel: 'bone' } },
+  { __typename: 'Cat', name: 'Mittens', ownerId: 'u-bob', vetId: 'u-alice' },
 ];
 
 let mutationCounter = 0;
@@ -204,6 +204,7 @@ const DogType = new GraphQLObjectType({
       type: new GraphQLNonNull(UserType),
       resolve: (p) => usersData[p.ownerId],
     },
+    toy: { type: BrokenBoxType },
   }),
 });
 
@@ -215,6 +216,10 @@ const CatType = new GraphQLObjectType({
     owner: {
       type: new GraphQLNonNull(UserType),
       resolve: (p) => usersData[p.ownerId],
+    },
+    vet: {
+      type: UserType,
+      resolve: (p) => (p.vetId ? usersData[p.vetId] : null),
     },
   }),
 });
@@ -524,10 +529,20 @@ const testCases = [
     kind: 'valid',
     query: '{ user(id: "u-alice") {} }',
   },
+  {
+    id: 'valid-heterogeneous-composite-subselection-merge',
+    kind: 'valid',
+    query: '{ pets { name ... on Dog { extra: toy { label: mustExist } } ... on Cat { extra: vet { label: name } } } }',
+  },
 
   // =========================================================================
   // Category B: Invalid Queries (both engines must reject with errors)
   // =========================================================================
+  {
+    id: 'invalid-heterogeneous-composite-subselection-type-conflict',
+    kind: 'invalid',
+    query: '{ pets { ... on Dog { extra: toy { conflict: oldLabel } } ... on Cat { extra: vet { conflict: role } } } }',
+  },
   {
     id: 'invalid-syntax-unclosed-brace',
     kind: 'invalid',
