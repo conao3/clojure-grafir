@@ -747,6 +747,12 @@
                :types {:Query {:fields {:hello {:type :String :resolve (constantly "world")}}}}})]
       (is (= {:data {:hello "world"}}
              (exec/execute s "{ hello }" {:timeout-ms Long/MAX_VALUE})))
-      (let [bad-res (exec/execute s "{ hello }" {:timeout-ms "not-a-number"})]
-        (is (seq (:errors bad-res)))
-        (is (= "INTERNAL_SERVER_ERROR" (get-in bad-res [:errors 0 :extensions :code])))))))
+      (is (= {:data {:hello "world"}}
+             (exec/execute s "{ hello }" {:timeout-ms Double/POSITIVE_INFINITY})))
+      (is (= "TIMEOUT"
+             (get-in (exec/execute s "{ hello }" {:timeout-ms Double/NEGATIVE_INFINITY})
+                     [:errors 0 :extensions :code])))
+      (doseq [invalid ["not-a-number" Double/NaN]]
+        (let [bad-res (exec/execute s "{ hello }" {:timeout-ms invalid})]
+          (is (seq (:errors bad-res)))
+          (is (= "INTERNAL_SERVER_ERROR" (get-in bad-res [:errors 0 :extensions :code]))))))))
