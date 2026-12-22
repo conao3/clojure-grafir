@@ -13,6 +13,9 @@
       UUID)))
 
 
+(set! *warn-on-reflection* true)
+
+
 (deftest compile-root-select-test
   (testing "parameterized root select with filters, sort, limit cap, and offset"
     (let [u1 (UUID/fromString "11111111-2222-3333-4444-555555555555")

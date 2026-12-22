@@ -23,6 +23,9 @@
       UUID)))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def supported-filter-ops
   "Set of supported schema-declared SQL filter operators."
   #{:= :!= :< :<= :> :>= :in :ilike :is-null :ilike-any})

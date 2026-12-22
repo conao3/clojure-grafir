@@ -1,5 +1,8 @@
 ;; Execute the Clojure blocks of each supplied, trusted Markdown file in order.
-(require '[clojure.string :as str])
+(ns check-examples
+  (:require
+    [clojure.string :as str]))
+
 
 (doseq [[i path] (map-indexed vector *command-line-args*)]
   (let [blocks (map second (re-seq #"(?ms)^```clojure\r?\n(.*?)^```\r?$" (slurp path)))]

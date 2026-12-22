@@ -14,6 +14,9 @@
     [grafir.schema.malli :as schema-malli]))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def ^:private graphql-name-re #"^[_A-Za-z][_0-9A-Za-z]*$")
 (def ^:private reserved-enum-names #{"true" "false" "null"})
 

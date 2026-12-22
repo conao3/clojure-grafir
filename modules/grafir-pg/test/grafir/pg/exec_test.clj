@@ -14,6 +14,9 @@
       UUID)))
 
 
+(set! *warn-on-reflection* true)
+
+
 (deftest build-connection-unit-test
   (testing "empty rows produce empty edges and false hasNextPage"
     (is (= {:edges []

@@ -5,6 +5,9 @@
     [grafir.schema.core :as schema]))
 
 
+(set! *warn-on-reflection* true)
+
+
 (deftest batching-and-query-execution-test
   (let [batch-calls (atom [])
         s (schema/compile-schema

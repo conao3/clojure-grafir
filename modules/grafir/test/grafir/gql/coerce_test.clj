@@ -5,6 +5,9 @@
     [grafir.gql.parser :as parser]))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def ^:private test-schema
   {:scalars
    {:Date

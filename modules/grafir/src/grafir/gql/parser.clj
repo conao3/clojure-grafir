@@ -5,6 +5,9 @@
     [grafir.gql.lexer :as lexer]))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def ^:private operation-types
   {"query" :query
    "mutation" :mutation

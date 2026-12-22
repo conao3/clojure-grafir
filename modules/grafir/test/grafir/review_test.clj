@@ -6,6 +6,9 @@
     [grafir.core :as g]))
 
 
+(set! *warn-on-reflection* true)
+
+
 (defn- fail
   [& _]
   (throw (AssertionError. "Review executed a resolver")))

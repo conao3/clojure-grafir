@@ -29,6 +29,9 @@
       PGobject)))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def ^:private ident-re #"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
 

@@ -17,6 +17,9 @@
       SQLException)))
 
 
+(set! *warn-on-reflection* true)
+
+
 (defn mask-db-error!
   "Throws a masked ex-info for a database failure. The GraphQL response never
    sees table names, constraint names, SQL text, or driver internals, while

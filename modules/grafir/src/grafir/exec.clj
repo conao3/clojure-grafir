@@ -21,6 +21,9 @@
     [grafir.schema.introspection :as introspection]))
 
 
+(set! *warn-on-reflection* true)
+
+
 ;; ---------------------------------------------------------------------------
 ;; Timing, Telemetry, Deadlines & Error Masking
 ;; ---------------------------------------------------------------------------

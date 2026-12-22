@@ -15,6 +15,9 @@
       PGobject)))
 
 
+(set! *warn-on-reflection* true)
+
+
 (deftest identifier-validation-test
   (testing "accepts valid SQL identifiers"
     (is (types/valid-ident? :users))

@@ -1,4 +1,5 @@
 GENERATED := modules/grafir/src/grafir/generated
+LINT_PATHS := build.clj modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test playground/server.clj test-oracle/runner.clj examples/plan_report.clj examples/contracts/src bench scripts/check-examples.clj scripts/check-otel.clj
 
 .PHONY: check check-fast check-generated check-lint check-clj audit generate format test-core test-pg test-oracle jar deploy
 
@@ -43,12 +44,12 @@ check-generated:
 	bash scripts/check-generated.sh
 
 check-lint:
-	clj-kondo --lint build.clj modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test
-	cljstyle check build.clj modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test
+	clj-kondo --lint $(LINT_PATHS)
+	cljstyle check $(LINT_PATHS)
 
 check-clj:
 	clojure -M:test-core
-	clojure -M:test --skip-meta :integration
+	clojure -M:test --focus grafir-pg --skip-meta :integration
 
 test-core:
 	clojure -M:test-core
@@ -65,7 +66,7 @@ audit:
 
 format:
 	nix fmt
-	cljstyle fix build.clj modules/grafir/src modules/grafir/test modules/grafir-pg/src modules/grafir-pg/test
+	cljstyle fix $(LINT_PATHS)
 
 jar:
 	clojure -T:build jar

@@ -1,7 +1,12 @@
 ;; Compare complete text-to-data calls, interleaved in the same JVM.
-(require '[com.walmartlabs.lacinia :as lacinia]
-         '[com.walmartlabs.lacinia.schema :as schema]
-         '[grafir.core :as grafir])
+(ns compare
+  (:require
+    [com.walmartlabs.lacinia :as lacinia]
+    [com.walmartlabs.lacinia.schema :as schema]
+    [grafir.core :as grafir]))
+
+
+(set! *warn-on-reflection* true)
 
 
 (defn workload

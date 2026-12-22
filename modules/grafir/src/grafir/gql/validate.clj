@@ -11,6 +11,9 @@
     [grafir.schema.introspection :as introspection]))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def default-opts
   "Default pre-plan DoS limits for document validation."
   {:max-depth 16

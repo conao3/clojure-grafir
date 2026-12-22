@@ -21,6 +21,9 @@
       PGobject)))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def ^:private db-spec
   {:dbtype "postgresql"
    :host (or (System/getenv "GRAFIR_PG_HOST") "127.0.0.1")

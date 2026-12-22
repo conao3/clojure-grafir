@@ -6,6 +6,9 @@
     [grafir.core :as grafir]))
 
 
+(set! *warn-on-reflection* true)
+
+
 (defn- unexpected-call
   [& _]
   (throw (AssertionError. "Planning called a resolver")))

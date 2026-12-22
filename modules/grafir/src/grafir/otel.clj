@@ -12,6 +12,9 @@
       Tracer)))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def ^:private attributes
   {:duration-ms "grafir.duration_ms"
    :cost-bound "grafir.cost_bound"

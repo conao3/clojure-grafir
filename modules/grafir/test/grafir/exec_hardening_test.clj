@@ -8,6 +8,9 @@
     [grafir.schema.core :as schema]))
 
 
+(set! *warn-on-reflection* true)
+
+
 (defn- error-at
   [res path]
   (first (filter #(= path (:path %)) (:errors res))))

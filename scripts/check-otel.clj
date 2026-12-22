@@ -1,10 +1,22 @@
 ;; Exercise the optional bridge with the real SDK and an in-memory processor.
-(require '[grafir.core :as grafir]
-         '[grafir.otel :as otel])
+(ns check-otel
+  (:require
+    [grafir.core :as grafir]
+    [grafir.otel :as otel])
+  (:import
+    (io.opentelemetry.api.trace
+      Span
+      StatusCode)
+    (io.opentelemetry.sdk.trace
+      ReadableSpan
+      SdkTracerProvider
+      SpanProcessor)
+    (io.opentelemetry.sdk.trace.data
+      EventData
+      SpanData)))
 
 
-(import '(io.opentelemetry.api.trace Span StatusCode)
-        '(io.opentelemetry.sdk.trace SpanProcessor SdkTracerProvider))
+(set! *warn-on-reflection* true)
 
 
 (def spans (atom []))
@@ -18,7 +30,7 @@
 
     (onStart [_ _ _])
 
-    (onEnd [_ span] (swap! spans conj (.toSpanData span)))))
+    (onEnd [_ span] (swap! spans conj (.toSpanData ^ReadableSpan span)))))
 
 
 (def schema
@@ -42,14 +54,15 @@
         (grafir/execute schema "{value}" {:on-event otel/on-event}))
       (finally (.end parent)))
     (assert (= 4 (count @spans)))
-    (let [[ok broken bad outer] @spans
+    (let [[^SpanData ok ^SpanData broken ^SpanData bad ^SpanData outer] @spans
           events (.getEvents ok)]
       (assert (= (.getSpanId outer) (.getParentSpanId ok)))
-      (assert (= (mapv #(str "grafir." (name (:event %))) @seen) (mapv #(.getName %) events)))
-      (assert (some #(= "grafir.step" (.getName %)) events))
+      (assert (= (mapv #(str "grafir." (name (:event %))) @seen)
+                 (mapv (fn [^EventData e] (.getName e)) events)))
+      (assert (some (fn [^EventData e] (= "grafir.step" (.getName e))) events))
       (assert (seq (.getEvents outer)))
       (assert (= StatusCode/UNSET (.getStatusCode (.getStatus ok))))
-      (assert (every? #(= StatusCode/ERROR (.getStatusCode (.getStatus %))) [broken bad]))
+      (assert (every? (fn [^SpanData s] (= StatusCode/ERROR (.getStatusCode (.getStatus s)))) [broken bad]))
       (assert (not (re-find #"private" (str @spans)))))))
 
 

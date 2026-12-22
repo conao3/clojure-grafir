@@ -21,6 +21,9 @@
       PGobject)))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def ^:private u1 (UUID/fromString "11111111-1111-1111-1111-111111111111"))
 (def ^:private org-a (UUID/fromString "0a000000-0000-0000-0000-000000000001"))
 (def ^:private org-b (UUID/fromString "0a000000-0000-0000-0000-000000000002"))

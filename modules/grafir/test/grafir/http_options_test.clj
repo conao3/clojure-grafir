@@ -14,6 +14,9 @@
       StandardCharsets)))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def ^:private calls (atom []))
 
 

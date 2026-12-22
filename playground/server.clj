@@ -28,6 +28,9 @@
       TimeUnit)))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def ^:private players
   [{:id "01" :name "Aria Chen" :league "summit" :privateNote "Qualified for the final"}
    {:id "02" :name "Mateo Ruiz" :league "summit" :privateNote "Reviewed by the judges"}
@@ -244,7 +247,7 @@
   (let [files (into {} (map (fn [[route [mime file]]]
                               [route [mime (Files/readAllBytes (Path/of "playground" (into-array String [file])))]]))
                     assets)
-        server (HttpServer/create (InetSocketAddress. "127.0.0.1" port) 16)
+        server (HttpServer/create (InetSocketAddress. "127.0.0.1" (int port)) 16)
         port (.getPort (.getAddress server))
         hosts #{(str "127.0.0.1:" port) (str "localhost:" port)}
         executor (ThreadPoolExecutor. 4 4 0 TimeUnit/MILLISECONDS

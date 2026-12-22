@@ -8,6 +8,9 @@
     [grafir.schema.core :as schema]))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def ^:private test-schema
   (schema/compile-schema
     {:auth-mode :permissive

@@ -9,6 +9,9 @@
     [leanfran.runtime :as rt]))
 
 
+(set! *warn-on-reflection* true)
+
+
 ;; has-cycle?
 
 (deftest has-cycle-test

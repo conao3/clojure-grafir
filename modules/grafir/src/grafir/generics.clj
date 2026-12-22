@@ -3,6 +3,9 @@
     [clojure.string :as str]))
 
 
+(set! *warn-on-reflection* true)
+
+
 (defn- type-name?
   [value]
   (and (keyword? value)

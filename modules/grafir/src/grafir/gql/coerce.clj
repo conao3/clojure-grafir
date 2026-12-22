@@ -4,6 +4,9 @@
    output serialization.")
 
 
+(set! *warn-on-reflection* true)
+
+
 (def ^:private int32-min -2147483648)
 (def ^:private int32-max 2147483647)
 

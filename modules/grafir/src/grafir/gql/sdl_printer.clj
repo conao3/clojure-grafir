@@ -5,6 +5,9 @@
     [grafir.gql.coerce :as coerce]))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def ^:private built-in-scalar-names
   #{"Int" "Float" "String" "Boolean" "ID"})
 

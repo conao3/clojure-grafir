@@ -8,6 +8,9 @@
       StandardCharsets)))
 
 
+(set! *warn-on-reflection* true)
+
+
 (def default-opts
   "Default lexer DoS limit options."
   {:max-doc-bytes 65536

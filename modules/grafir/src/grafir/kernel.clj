@@ -11,6 +11,9 @@
     [leanfran.runtime :as rt]))
 
 
+(set! *warn-on-reflection* true)
+
+
 ;; Cycle detection
 
 (defn- lower-graph

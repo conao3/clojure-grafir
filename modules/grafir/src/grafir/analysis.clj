@@ -5,6 +5,9 @@
     [grafir.report :as report]))
 
 
+(set! *warn-on-reflection* true)
+
+
 (defn- initial-step
   [step]
   {:step-id (:step/id step)

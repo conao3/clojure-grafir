@@ -4,6 +4,9 @@
     [grafir.auth :as auth]))
 
 
+(set! *warn-on-reflection* true)
+
+
 (deftest validate-rule-test
   (testing "accepts valid declarative predicates"
     (is (= :allow (auth/validate-rule :allow)))
