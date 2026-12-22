@@ -394,3 +394,66 @@
       (is (= "INTERNAL_SERVER_ERROR" (get-in (parse-body resp) [:errors 0 :extensions :code])))
       (is (= 1 (count @errors-seen)))
       (is (instance? AssertionError (:throwable (first @errors-seen)))))))
+
+
+(deftest single-deadline-handoff-and-batch-graphql-stage-test
+  (testing "FB-11: single-request execution shares planning deadline-ns rather than restarting budget"
+    (let [seen (atom [])
+          s (timeout-probe-schema seen)
+          exhaust-opts {:schema s
+                        :timeout-ms 40
+                        :result-headers {"x-gql" "1"}
+                        :on-plan (fn [_ _] (Thread/sleep 70))}
+          partial-opts {:schema s
+                        :timeout-ms 5000
+                        :on-plan (fn [_ _] (Thread/sleep 60))}]
+      (doseq [h [(http/ring-handler exhaust-opts)
+                 ((http/wrap-plan s exhaust-opts) (http/ring-handler exhaust-opts))]]
+        (let [resp (h (post-query {:query "{ v }"}))
+              body (parse-body resp)]
+          (is (= "TIMEOUT" (get-in body [:errors 0 :extensions :code])))
+          (is (= "1" (get-in resp [:headers "x-gql"])))
+          (is (empty? @seen))))
+      (let [resp ((http/ring-handler partial-opts) (post-query {:query "{ v }"}))]
+        (is (= {:data {:v "ok"}} (parse-body resp)))
+        (is (= 1 (count @seen)))
+        (is (< 4000 (long (first @seen)) 4960)))))
+
+  (testing "FB-14: batch :max-cost, :budget, and :on-plan errors stay in GraphQL stage with :result-headers and skip :error-response-fn"
+    (let [http-stage-calls (atom [])
+          errors-seen (atom [])
+          base-opts {:schema test-schema
+                     :allow-batch? true
+                     :result-headers {"cache-control" "no-store"}
+                     :error-response-fn (fn [_ kind resp]
+                                          (swap! http-stage-calls conj kind)
+                                          (assoc resp :body "http-rejected"))
+                     :on-error #(swap! errors-seen conj %)}
+          single-cost (:plan/cost-bound (plan/explain test-schema "{ items { id name } }"))
+          cost-handler (http/ring-handler (assoc base-opts :max-cost (inc single-cost)))
+          budget-handler (http/ring-handler (assoc base-opts :budget {:step-calls 0}))
+          wrapped-budget ((http/wrap-plan test-schema {:allow-batch? true}) budget-handler)
+          on-plan-batch (http/ring-handler (assoc base-opts
+                                                  :on-plan (fn [_ _] (throw (RuntimeException. "plan hook boom")))))
+          on-plan-single (http/ring-handler (assoc (dissoc base-opts :allow-batch?)
+                                                   :on-plan (fn [_ _] (throw (RuntimeException. "single hook boom")))))]
+      (let [resp (cost-handler (post-query [{:query "{ items { id name } }"} {:query "{ items { id name } }"}]))]
+        (is (= 400 (:status resp)))
+        (is (= "COST_LIMIT_EXCEEDED" (get-in (parse-body resp) [:errors 0 :extensions :code])))
+        (is (= "no-store" (get-in resp [:headers "cache-control"])))
+        (is (empty? @http-stage-calls)))
+      (doseq [h [budget-handler wrapped-budget]]
+        (let [resp (h (post-query [{:query "{ hello }"}]))]
+          (is (= 400 (:status resp)))
+          (is (= "BUDGET_EXCEEDED" (get-in (parse-body resp) [:errors 0 :extensions :code])))
+          (is (= "no-store" (get-in resp [:headers "cache-control"])))
+          (is (empty? @http-stage-calls))))
+      (doseq [[h payload] [[on-plan-batch [{:query "{ hello }"}]]
+                           [on-plan-single {:query "{ hello }"}]]]
+        (reset! errors-seen [])
+        (let [resp (h (post-query payload))]
+          (is (= 500 (:status resp)))
+          (is (= "INTERNAL_SERVER_ERROR" (get-in (parse-body resp) [:errors 0 :extensions :code])))
+          (is (= "no-store" (get-in resp [:headers "cache-control"])))
+          (is (= 1 (count @errors-seen)))
+          (is (empty? @http-stage-calls)))))))

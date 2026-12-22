@@ -868,10 +868,29 @@
 ;; Planning
 ;; ---------------------------------------------------------------------------
 
+(def ^:private ^:const max-timeout-ms
+  4611686018427)
+
+
 (defn- deadline-from
   [timeout-ms]
   (when (some? timeout-ms)
-    (+ (System/nanoTime) (* (long timeout-ms) 1000000))))
+    (when (or (not (number? timeout-ms))
+              (and (float? timeout-ms) (Double/isNaN (double timeout-ms))))
+      (throw (ex-info (str "Invalid :timeout-ms option: " (pr-str timeout-ms))
+                      {:grafir/error-kind :invalid-option})))
+    (let [clamped (cond
+                    (>= timeout-ms max-timeout-ms) max-timeout-ms
+                    (<= timeout-ms (- max-timeout-ms)) (- max-timeout-ms)
+                    :else (long (Math/ceil (double timeout-ms))))]
+      (unchecked-add (System/nanoTime) (* clamped 1000000)))))
+
+
+(defn- remaining-deadline-ms
+  [deadline-ns]
+  (when (some? deadline-ns)
+    (long (Math/ceil (/ (double (unchecked-subtract (long deadline-ns) (System/nanoTime)))
+                        1000000.0)))))
 
 
 (defn- request-timeout-ms
@@ -1018,30 +1037,37 @@
       (throw (http-stage-error t)))))
 
 
+(defn- graphql-stage-error
+  "Marks an exception raised during the GraphQL stage (document lookup,
+   parsing, validation, planning, cost/budget enforcement, or :on-plan)."
+  [ctx ^Throwable t]
+  (ex-info (or (.getMessage t) "GraphQL request error")
+           {::graphql-stage t ::ctx ctx}
+           t))
+
+
 (defn- compute-request-plan
   [schema {:keys [on-plan] :as opts} request]
-  (let [{:keys [gql-req ctx]} (parse-http-request opts request)
-        deadline-ns (deadline-from (request-timeout-ms opts request))]
-    (if (contains? gql-req :batch)
-      (compute-batch-plans schema opts request (:batch gql-req) ctx deadline-ns)
-      (let [compiled-plan (try
-                            (let [p (plan-gql-request schema opts request gql-req ctx deadline-ns)]
-                              (when (some? (:budget opts))
-                                (budget/enforce! [p] (:budget opts)))
-                              p)
-                            (catch Throwable t
-                              (exec/rethrow-if-fatal! t)
-                              (throw (ex-info (or (.getMessage t) "GraphQL request error")
-                                              {::graphql-stage t ::ctx ctx}
-                                              t))))
-            enriched-req (assoc request
-                                :grafir/plan compiled-plan
-                                :grafir/cost-bound (:plan/cost-bound compiled-plan)
-                                :grafir/ctx ctx
-                                :grafir/request gql-req)]
-        (when (fn? on-plan)
-          (on-plan enriched-req compiled-plan))
-        enriched-req))))
+  (let [{:keys [gql-req ctx]} (parse-http-request opts request)]
+    (try
+      (let [deadline-ns (deadline-from (request-timeout-ms opts request))]
+        (if (contains? gql-req :batch)
+          (compute-batch-plans schema opts request (:batch gql-req) ctx deadline-ns)
+          (let [compiled-plan (plan-gql-request schema opts request gql-req ctx deadline-ns)
+                _ (when (some? (:budget opts))
+                    (budget/enforce! [compiled-plan] (:budget opts)))
+                enriched-req (assoc request
+                                    :grafir/plan compiled-plan
+                                    :grafir/cost-bound (:plan/cost-bound compiled-plan)
+                                    :grafir/ctx ctx
+                                    :grafir/request gql-req
+                                    :grafir/deadline-ns deadline-ns)]
+            (when (fn? on-plan)
+              (on-plan enriched-req compiled-plan))
+            enriched-req)))
+      (catch Throwable t
+        (exec/rethrow-if-fatal! t)
+        (throw (graphql-stage-error ctx t))))))
 
 
 ;; ---------------------------------------------------------------------------
@@ -1158,9 +1184,7 @@
               (when-not public?
                 (exec/report-error! on-error err {:phase :http}))
               (response-body opts {:errors errors}))
-            (let [remaining (when deadline-ns
-                              (long (Math/ceil (/ (double (- (long deadline-ns) (System/nanoTime)))
-                                                  1000000.0))))]
+            (let [remaining (remaining-deadline-ms deadline-ns)]
               (response-body
                 opts
                 (if (and (some? remaining) (<= (long remaining) 0))
@@ -1295,32 +1319,40 @@
                          request
                          (compute-request-plan schema opts request))
               _ (when (and (some? (:budget opts)) (identical? enriched request))
-                  (budget/enforce! (if-let [batch (:grafir/batch enriched)]
-                                     (keep :plan batch)
-                                     [(:grafir/plan enriched)])
-                                   (:budget opts)))
+                  (try
+                    (budget/enforce! (if-let [batch (:grafir/batch enriched)]
+                                       (keep :plan batch)
+                                       [(:grafir/plan enriched)])
+                                     (:budget opts))
+                    (catch Throwable t
+                      (exec/rethrow-if-fatal! t)
+                      (throw (graphql-stage-error (:grafir/ctx enriched) t)))))
               ctx (or (:grafir/ctx enriched)
                       (when (fn? (:context-fn opts))
                         ((:context-fn opts) enriched))
                       {})
               adapter-ctx (merge adapter-ctx
                                  (when (fn? adapter-ctx-fn)
-                                   (adapter-ctx-fn enriched ctx)))]
+                                   (adapter-ctx-fn enriched ctx)))
+              deadline-ns (or (:grafir/deadline-ns enriched)
+                              (deadline-from timeout-ms))]
           (if (contains? enriched :grafir/batch)
             (json-response opts 200 media-type
-                           (execute-batch schema opts (:grafir/batch enriched) ctx adapter-ctx
-                                          (or (:grafir/deadline-ns enriched)
-                                              (deadline-from timeout-ms)))
+                           (execute-batch schema opts (:grafir/batch enriched) ctx adapter-ctx deadline-ns)
                            (:result-headers opts))
             (let [compiled-plan (:grafir/plan enriched)
-                  exec-result (exec/execute schema compiled-plan
-                                            {:ctx ctx
-                                             :timeout-ms timeout-ms
-                                             :on-event on-event
-                                             :on-error on-error
-                                             :wrap-mutation wrap-mutation
-                                             :adapter-ctx adapter-ctx
-                                             :error-locations? (:error-locations? opts)})]
+                  remaining (remaining-deadline-ms deadline-ns)
+                  exec-result (if (and (some? remaining) (<= (long remaining) 0))
+                                {:errors [{:message "Execution timed out"
+                                           :extensions {:code "TIMEOUT"}}]}
+                                (exec/execute schema compiled-plan
+                                              {:ctx ctx
+                                               :timeout-ms remaining
+                                               :on-event on-event
+                                               :on-error on-error
+                                               :wrap-mutation wrap-mutation
+                                               :adapter-ctx adapter-ctx
+                                               :error-locations? (:error-locations? opts)}))]
               (result-response opts media-type exec-result))))
         (catch Throwable t
           (exec/rethrow-if-fatal! t)
