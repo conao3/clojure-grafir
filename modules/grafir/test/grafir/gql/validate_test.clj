@@ -276,3 +276,42 @@
           errs (validate/validate-document test-schema doc {:max-depth 3})]
       (is (= 1 (count errs)))
       (is (str/includes? (:message (first errs)) "exceeds maximum allowed depth")))))
+
+
+(deftest cyclic-fragment-dag-and-overlapping-fields-dos-test
+  (testing "30-level two-width DAG combined with a self-cyclic fragment returns cycle error in under 1s"
+    (let [layers 30
+          q (str "query { ...A" layers " }\n"
+                 "fragment A0 on Query { __typename }\n"
+                 "fragment B0 on Query { __typename }\n"
+                 (str/join "\n"
+                           (for [i (range 1 (inc layers))
+                                 prefix ["A" "B"]]
+                             (str "fragment " prefix i " on Query { ...A" (dec i) " ...B" (dec i) " }")))
+                 "\nfragment Z on Query { ...Z }")
+          doc (parser/parse-document q)
+          t0 (System/nanoTime)
+          fut (future (validate/validate-document test-schema doc))
+          res (deref fut 1000 ::timeout)
+          elapsed-ms (/ (- (System/nanoTime) t0) 1e6)]
+      (when (= ::timeout res)
+        (future-cancel fut))
+      (is (not= ::timeout res) "find-cyclic-fragments timed out on 30-level 2-width DAG + self-loop")
+      (when (not= ::timeout res)
+        (is (< elapsed-ms 1000.0))
+        (is (some #(str/includes? (:message %) "Cannot spread fragment 'Z' within itself") res)))))
+
+  (testing "9000 repeated identical fields within default lexer limits validate quickly and respect deadlines"
+    (let [q (str "{ user(id: \"1\") { " (str/join " " (repeat 9000 "id")) " } }")
+          doc (parser/parse-document q)
+          t0 (System/nanoTime)
+          fut (future (validate/validate-document test-schema doc))
+          res (deref fut 1000 ::timeout)
+          elapsed-ms (/ (- (System/nanoTime) t0) 1e6)]
+      (when (= ::timeout res)
+        (future-cancel fut))
+      (is (= [] res))
+      (is (< elapsed-ms 1000.0))
+      (is (thrown-with-msg?
+            clojure.lang.ExceptionInfo #"Execution timed out"
+            (validate/validate-document test-schema doc {:deadline-ns (- (System/nanoTime) 1000000)}))))))

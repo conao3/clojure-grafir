@@ -402,20 +402,25 @@
 
 (defn- find-cyclic-fragments
   "Returns set of fragment names that participate in a cycle."
-  [adj]
+  [adj deadline-ns]
   (let [cyclic (volatile! #{})]
     (doseq [start (keys adj)]
-      (letfn [(reaches-start?
-                [node visited]
-                (let [neighbors (get adj node)]
-                  (cond
-                    (contains? neighbors start) true
-                    :else (boolean (some (fn [n]
-                                           (when-not (contains? visited n)
-                                             (reaches-start? n (conj visited n))))
-                                         neighbors)))))]
-        (when (reaches-start? start #{})
-          (vswap! cyclic conj start))))
+      (check-deadline! deadline-ns)
+      (let [visited (volatile! #{})]
+        (letfn [(reaches-start?
+                  [node]
+                  (check-deadline! deadline-ns)
+                  (let [neighbors (get adj node)]
+                    (if (contains? neighbors start)
+                      true
+                      (boolean
+                        (some (fn [n]
+                                (when-not (contains? @visited n)
+                                  (vswap! visited conj n)
+                                  (reaches-start? n)))
+                              neighbors)))))]
+          (when (reaches-start? start)
+            (vswap! cyclic conj start)))))
     @cyclic))
 
 
@@ -426,7 +431,7 @@
                          [(:name fdef) (collect-direct-spreads (:selection-set fdef))]))
                   fragment-defs)]
     (when (and (seq adj) (kernel/has-cycle? adj))
-      (let [cyclic-names (find-cyclic-fragments adj)]
+      (let [cyclic-names (find-cyclic-fragments adj (:deadline-ns vctx))]
         (if (seq cyclic-names)
           (doseq [fdef fragment-defs
                   :when (contains? cyclic-names (:name fdef))]
@@ -438,32 +443,33 @@
 ;; Overlapping Fields Can Be Merged
 ;; ---------------------------------------------------------------------------
 
-(defn- ast-value-equal?
-  [a b]
-  (and (= (:kind a) (:kind b))
-       (case (:kind a)
-         :variable (= (:name a) (:name b))
-         :int (= (:value a) (:value b))
-         :float (= (:value a) (:value b))
-         :string (= (:value a) (:value b))
-         :boolean (= (:value a) (:value b))
-         :null true
-         :enum (= (:value a) (:value b))
-         :list (and (= (count (:values a)) (count (:values b)))
-                    (every? true? (map ast-value-equal? (:values a) (:values b))))
-         :object (let [fa (into {} (map (juxt :name :value)) (:fields a))
-                       fb (into {} (map (juxt :name :value)) (:fields b))]
-                   (and (= (set (keys fa)) (set (keys fb)))
-                        (every? (fn [[k va]] (ast-value-equal? va (get fb k))) fa)))
-         false)))
+(defn- normalize-ast-value
+  [v]
+  (when v
+    (case (:kind v)
+      :variable [:variable (:name v)]
+      :int [:int (:value v)]
+      :float [:float (:value v)]
+      :string [:string (:value v)]
+      :boolean [:boolean (:value v)]
+      :null [:null]
+      :enum [:enum (:value v)]
+      :list [:list (mapv normalize-ast-value (:values v))]
+      :object [:object (into {}
+                             (map (fn [{:keys [name value]}]
+                                    [name (normalize-ast-value value)]))
+                             (:fields v))]
+      [(:kind v) (:value v)])))
 
 
-(defn- same-arguments?
-  [args1 args2]
-  (let [m1 (into {} (map (juxt :name :value)) args1)
-        m2 (into {} (map (juxt :name :value)) args2)]
-    (and (= (set (keys m1)) (set (keys m2)))
-         (every? (fn [[k v1]] (ast-value-equal? v1 (get m2 k))) m1))))
+(defn- normalize-ast-args
+  [args]
+  (if (empty? args)
+    {}
+    (into {}
+          (map (fn [{:keys [name value]}]
+                 [name (normalize-ast-value value)]))
+          args)))
 
 
 (defn- same-response-shape?
@@ -532,56 +538,81 @@
       (:selections sel-set))))
 
 
+(defn- dedupe-merge-group
+  [deadline-ns group]
+  (loop [remaining group
+         seen #{}
+         acc (transient [])]
+    (if (empty? remaining)
+      (persistent! acc)
+      (let [entry (first remaining)
+            _ (check-deadline! deadline-ns)
+            norm-args (normalize-ast-args (get-in entry [:field :arguments]))
+            sig [(:parent-type entry) (get-in entry [:field :name]) norm-args]]
+        (if (contains? seen sig)
+          (recur (rest remaining) seen acc)
+          (recur (rest remaining)
+                 (conj seen sig)
+                 (conj! acc (assoc entry :norm-args norm-args))))))))
+
+
 (defn- validate-overlapping-fields!
   [vctx parent-type-kw sel-set]
   (when sel-set
-    (check-deadline! (:deadline-ns vctx))
-    (let [entries (collect-fields-for-merge vctx parent-type-kw sel-set (volatile! #{}))
-          grouped (group-by :response-name entries)
-          all-types (:all-types vctx)]
-      (doseq [[rname group] grouped
-              :when (> (count group) 1)]
-        (let [n (count group)]
-          (dotimes [i n]
-            (let [a (nth group i)
-                  pa (:parent-type a)
-                  fa (:field a)
-                  da (:field-def a)
-                  pa-kind (:kind (get all-types pa))]
-              (doseq [j (range (inc i) n)]
-                (let [b (nth group j)
-                      pb (:parent-type b)
-                      fb (:field b)
-                      db (:field-def b)
-                      pb-kind (:kind (get all-types pb))]
-                  (when (and da db)
-                    (when-not (same-response-shape? all-types (:type da) (:type db))
-                      (add-error! vctx
-                                  (str "Fields '" rname "' conflict because they return conflicting types")
-                                  (:loc fb)))
-                    (when (or (= pa pb)
-                              (not= :object pa-kind)
-                              (not= :object pb-kind))
-                      (when (not= (:name fa) (:name fb))
-                        (add-error! vctx
-                                    (str "Fields '" rname "' conflict because '" (:name fa)
-                                         "' and '" (:name fb) "' are different fields")
-                                    (:loc fb)))
-                      (when-not (same-arguments? (:arguments fa) (:arguments fb))
-                        (add-error! vctx
-                                    (str "Fields '" rname "' conflict because they have differing arguments")
-                                    (:loc fb)))))))))))
-      ;; Recursively check merged sub-selection sets for each response group
-      (doseq [[_ group] grouped]
-        (let [sub-sels (keep (fn [{:keys [field field-def]}]
-                               (when (and field-def (:selection-set field))
-                                 [(schema/unwrap-type (:type field-def)) (:selection-set field)]))
-                             group)]
-          (when (> (count sub-sels) 1)
-            (let [merged-selections (vec (mapcat (comp :selections second) sub-sels))
-                  first-type (ffirst sub-sels)]
-              (validate-overlapping-fields! vctx first-type {:kind :selection-set
-                                                             :selections merged-selections}))))))))
+    (let [deadline-ns (:deadline-ns vctx)]
+      (check-deadline! deadline-ns)
+      (let [entries (collect-fields-for-merge vctx parent-type-kw sel-set (volatile! #{}))
+            grouped (group-by :response-name entries)
+            all-types (:all-types vctx)]
+        (doseq [[rname group] grouped
+                :when (> (count group) 1)]
+          (let [unique-group (dedupe-merge-group deadline-ns group)
+                n (count unique-group)]
+            (when (> n 1)
+              (dotimes [i n]
+                (check-deadline! deadline-ns)
+                (let [a (nth unique-group i)
+                      pa (:parent-type a)
+                      fa (:field a)
+                      da (:field-def a)
+                      na (:norm-args a)
+                      pa-kind (:kind (get all-types pa))]
+                  (doseq [j (range (inc i) n)]
+                    (check-deadline! deadline-ns)
+                    (let [b (nth unique-group j)
+                          pb (:parent-type b)
+                          fb (:field b)
+                          db (:field-def b)
+                          nb (:norm-args b)
+                          pb-kind (:kind (get all-types pb))]
+                      (when (and da db)
+                        (when-not (same-response-shape? all-types (:type da) (:type db))
+                          (add-error! vctx
+                                      (str "Fields '" rname "' conflict because they return conflicting types")
+                                      (:loc fb)))
+                        (when (or (= pa pb)
+                                  (not= :object pa-kind)
+                                  (not= :object pb-kind))
+                          (when (not= (:name fa) (:name fb))
+                            (add-error! vctx
+                                        (str "Fields '" rname "' conflict because '" (:name fa)
+                                             "' and '" (:name fb) "' are different fields")
+                                        (:loc fb)))
+                          (when (not= na nb)
+                            (add-error! vctx
+                                        (str "Fields '" rname "' conflict because they have differing arguments")
+                                        (:loc fb))))))))))))
+        ;; Recursively check merged sub-selection sets for each response group
+        (doseq [[_ group] grouped]
+          (let [sub-sels (keep (fn [{:keys [field field-def]}]
+                                 (when (and field-def (:selection-set field))
+                                   [(schema/unwrap-type (:type field-def)) (:selection-set field)]))
+                               group)]
+            (when (> (count sub-sels) 1)
+              (let [merged-selections (vec (mapcat (comp :selections second) sub-sels))
+                    first-type (ffirst sub-sels)]
+                (validate-overlapping-fields! vctx first-type {:kind :selection-set
+                                                               :selections merged-selections})))))))))
 
 
 ;; ---------------------------------------------------------------------------
