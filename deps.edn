@@ -30,4 +30,4 @@
                                        :description "Inspectable Plan-IR GraphQL engine for JVM Clojure with a Lean 4 verified kernel."}
                                       {:lib io.github.conao3/grafir-pg
                                        :dir "modules/grafir-pg"
-                                       :description "PostgreSQL read-query batch SQL adapter for Grafir."}]}}}}
+                                       :description "PostgreSQL read-query batch SQL adapter for grafir."}]}}}}

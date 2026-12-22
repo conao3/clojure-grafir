@@ -791,7 +791,8 @@
                                                    :resolve (fn [_ _ _] @box)}}}}})]
     (prop/for-all [matrix (gen/vector nested-grid-row-gen 0 5)]
                   (reset! box matrix)
-                  (let [over-max? (> (count matrix) 3)
+                  (let [over-max? (or (> (count matrix) 3)
+                                      (boolean (some #(and (sequential? %) (> (count %) 3)) matrix)))
                         has-null-violation? (boolean
                                               (some (fn [row]
                                                       (or (nil? row)
