@@ -161,4 +161,6 @@
       (is (= {"id" "42" "limit" 5 "tag" nil}
              (coerce/coerce-variable-values test-schema var-defs {:id "42" :limit 5 :tag nil})))
       (is (coercion-error? #(coerce/coerce-variable-values test-schema var-defs {})))
-      (is (coercion-error? #(coerce/coerce-variable-values test-schema var-defs {"id" nil}))))))
+      (is (coercion-error? #(coerce/coerce-variable-values test-schema var-defs {"id" nil})))
+      (is (coercion-error? #(coerce/coerce-variable-values test-schema var-defs 123)))
+      (is (coercion-error? #(coerce/coerce-variable-values test-schema var-defs [1]))))))

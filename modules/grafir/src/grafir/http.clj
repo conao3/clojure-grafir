@@ -248,10 +248,31 @@
           (str/split qs #"&"))))
 
 
+(defn- duplicate-query-param
+  [param-name]
+  (ex-info (str "Query parameter '" param-name "' must not be specified multiple times")
+           {:grafir/error-kind :malformed-json
+            :grafir/http-status 400
+            :grafir/public? true
+            :extensions {:code "BAD_USER_INPUT"}}))
+
+
 (defn- request-query-params
   [request]
-  (merge (into {} (query-pairs (:query-string request)))
-         (into {} (map (fn [[k v]] [(name k) v])) (:query-params request))))
+  (let [from-qs (reduce (fn [acc [k v]]
+                          (when (contains? acc k)
+                            (throw (duplicate-query-param k)))
+                          (assoc acc k v))
+                        {}
+                        (query-pairs (:query-string request)))
+        from-qp (reduce-kv (fn [acc k v]
+                             (let [k-str (name k)]
+                               (when (and (some? v) (not (string? v)))
+                                 (throw (duplicate-query-param k-str)))
+                               (assoc acc k-str v)))
+                           {}
+                           (:query-params request))]
+    (merge from-qs from-qp)))
 
 
 (def default-max-body-bytes
@@ -270,8 +291,10 @@
 
 (defn- check-string-size!
   [^String s max-bytes]
-  (when (> (alength (.getBytes s StandardCharsets/UTF_8)) (long max-bytes))
-    (throw (payload-too-large max-bytes)))
+  (let [limit (long max-bytes)]
+    (when (or (> (.length s) limit)
+              (> (alength (.getBytes s StandardCharsets/UTF_8)) limit))
+      (throw (payload-too-large max-bytes))))
   s)
 
 
@@ -319,7 +342,10 @@
     (cond
       (nil? body) ""
       (string? body) (check-string-size! body max-bytes)
-      (bytes? body) (check-string-size! (String. ^bytes body StandardCharsets/UTF_8) max-bytes)
+      (bytes? body) (let [bs ^bytes body]
+                      (when (> (alength bs) (long max-bytes))
+                        (throw (payload-too-large max-bytes)))
+                      (String. bs StandardCharsets/UTF_8))
       (instance? InputStream body) (read-input-stream-limited body max-bytes)
       (instance? Reader body) (read-reader-limited body max-bytes)
       :else (check-string-size! (str body) max-bytes))))
@@ -458,7 +484,10 @@
           (= ct "application/graphql")
           (let [raw-vars (get qparams "variables")
                 vars (when-not (str/blank? raw-vars)
-                       (parse-json-strict opts raw-vars "variables query parameter"))]
+                       (let [parsed (parse-json-strict opts raw-vars "variables query parameter")]
+                         (when-not (map? parsed)
+                           (throw (bad-request "GraphQL variables must be a JSON object")))
+                         parsed))]
             {:query (read-body-string request max-body-bytes)
              :variables vars
              :operation-name (get qparams "operationName")

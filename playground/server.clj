@@ -168,8 +168,11 @@
                       (str/split #";" 2) first str/trim str/lower-case (= "application/graphql"))
       (reject! 415 "Send the query as application/graphql."))
     (when-let [declared (.getFirst headers "Content-Length")]
-      (when (> (Long/parseLong declared) body-cap)
-        (reject! 413 "Query exceeds 8 KiB.")))
+      (let [n (parse-long (str/trim declared))]
+        (when (or (nil? n) (neg? n))
+          (reject! 400 "Invalid Content-Length header."))
+        (when (> n body-cap)
+          (reject! 413 "Query exceeds 8 KiB."))))
     (let [body (.readNBytes (.getRequestBody exchange) (inc body-cap))]
       (when (> (alength body) body-cap)
         (reject! 413 "Query exceeds 8 KiB."))

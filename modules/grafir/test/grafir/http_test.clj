@@ -317,3 +317,52 @@
           body (parse-body (handler (post-query {:query "{ v }"})))]
       (is (= "TIMEOUT" (get-in body [:errors 0 :extensions :code])))
       (is (empty? @seen)))))
+
+
+(deftest graphql-post-variables-and-duplicate-params-test
+  (let [errors-seen (atom [])
+        handler (http/ring-handler {:schema test-schema
+                                    :max-body-bytes 64
+                                    :on-error #(swap! errors-seen conj %)})]
+    (testing "POST application/graphql rejects non-map variables with HTTP 400 and zero :on-error calls"
+      (doseq [qs ["variables=123" "variables=true" "variables=%22str%22" "variables=%5B1%5D"]]
+        (let [resp (handler {:request-method :post
+                             :headers {"content-type" "application/graphql"
+                                       "accept" "application/graphql-response+json"}
+                             :query-string qs
+                             :body "query($w: String) { hello(who: $w) }"})]
+          (is (= 400 (:status resp)) qs)
+          (is (empty? @errors-seen) qs))))
+
+    (testing "POST application/graphql accepts valid map variables"
+      (let [resp (handler {:request-method :post
+                           :headers {"content-type" "application/graphql"}
+                           :query-string "variables=%7B%22w%22%3A%22Ada%22%7D"
+                           :body "query($w: String) { hello(who: $w) }"})]
+        (is (= 200 (:status resp)))
+        (is (= {:data {:hello "Hello, Ada"}} (parse-body resp)))))
+
+    (testing "duplicate query parameters (raw query-string or Ring vector :query-params) return HTTP 400"
+      (doseq [req [{:request-method :get
+                    :headers {"accept" "application/graphql-response+json"}
+                    :query-string "query=%7Bhello%7D&variables=a&variables=b"}
+                   {:request-method :get
+                    :headers {"accept" "application/graphql-response+json"}
+                    :query-params {"query" "{ hello }"
+                                   "variables" ["{}" "{}"]}}
+                   {:request-method :post
+                    :headers {"content-type" "application/graphql"}
+                    :query-params {"variables" ["{}" "{}"]}
+                    :body "{ hello }"}]]
+        (let [resp (handler req)]
+          (is (= 400 (:status resp)))
+          (is (empty? @errors-seen)))))
+
+    (testing "oversized byte[] body without Content-Length is rejected with HTTP 413"
+      (let [oversized (byte-array 100 (byte 65))
+            resp (handler {:request-method :post
+                           :headers {"content-type" "application/graphql"}
+                           :body oversized})]
+        (is (= 413 (:status resp)))
+        (is (= "PAYLOAD_TOO_LARGE" (get-in (parse-body resp) [:errors 0 :extensions :code])))
+        (is (empty? @errors-seen))))))

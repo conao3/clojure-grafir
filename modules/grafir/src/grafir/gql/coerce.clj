@@ -591,6 +591,8 @@
   "Coerces a raw variable map against an operation's variable-definitions AST.
    Returns a map keyed by variable name string."
   [schema variable-definitions raw-variables]
+  (when (and (some? raw-variables) (not (map? raw-variables)))
+    (throw (coercion-error "GraphQL variables must be a map" [])))
   (let [raw (or raw-variables {})]
     (reduce (fn [acc {:keys [name type default-value loc]}]
               (let [type-expr (ast-type->edn type)
