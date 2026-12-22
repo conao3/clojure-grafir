@@ -41,13 +41,34 @@
     (on-event event-map)))
 
 
+(defn- cancelled-error
+  ([]
+   (ex-info "Execution cancelled"
+            {:grafir/error-kind :cancelled
+             :grafir/public? true
+             :extensions {:code "CANCELLED"}}))
+  ([^Throwable cause]
+   (ex-info "Execution cancelled"
+            {:grafir/error-kind :cancelled
+             :grafir/public? true
+             :extensions {:code "CANCELLED"}}
+            cause)))
+
+
+(defn- rethrow-if-abort!
+  [^Throwable t]
+  (when (instance? InterruptedException t)
+    (.interrupt (Thread/currentThread))
+    (throw (cancelled-error t)))
+  (when (contains? #{:timeout :cancelled} (:grafir/error-kind (ex-data t)))
+    (throw t)))
+
+
 (defn- check-deadline!
   [deadline-ns]
   (when (Thread/interrupted)
-    (throw (ex-info "Execution cancelled"
-                    {:grafir/error-kind :cancelled
-                     :grafir/public? true
-                     :extensions {:code "CANCELLED"}})))
+    (.interrupt (Thread/currentThread))
+    (throw (cancelled-error)))
   (when (and deadline-ns (> (now-ns) (long deadline-ns)))
     (throw (ex-info "Execution timed out"
                     {:grafir/error-kind :timeout
@@ -444,6 +465,7 @@
                                     nil)]
                             (assoc acc inst-idx {:ok? true :value v}))
                           (catch Exception t
+                            (rethrow-if-abort! t)
                             (assoc acc inst-idx {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                       {}
                       group)]
@@ -476,6 +498,7 @@
                                  (let [pk (batch-parent-key-value ectx raw-res parent-type pk-field parent-val)]
                                    {:ok? true :value (read-result first-fdef sf fpath (get raw-res pk))})
                                  (catch Exception t
+                                   (rethrow-if-abort! t)
                                    {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                       {}
                       group))
@@ -485,10 +508,12 @@
                              (try
                                {:ok? true :value (read-result first-fdef sf fpath raw-res)}
                                (catch Exception t
+                                 (rethrow-if-abort! t)
                                  {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                     {}
                     group)))
               (catch Exception t
+                (rethrow-if-abort! t)
                 (fail-all t)))]
         (emit-step! on-event step (:step/kind step) (count parent-rows) t0 res-map)
         res-map)
@@ -508,10 +533,12 @@
                            (try
                              {:ok? true :value (read-result first-fdef sf fpath (lookup parent-val))}
                              (catch Exception t
+                               (rethrow-if-abort! t)
                                {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                   {}
                   group))
               (catch Exception t
+                (rethrow-if-abort! t)
                 (fail-all t)))]
         (emit-step! on-event step :batch-resolve (count unique-parents) t0 res-map)
         res-map)
@@ -528,6 +555,7 @@
                   (let [[v _] (unwrap-resolver-result (resolve-fn ctx args parent-val))]
                     (assoc acc inst-idx {:ok? true :value (read-result first-fdef sf fpath v)}))
                   (catch Exception t
+                    (rethrow-if-abort! t)
                     (assoc acc inst-idx {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
               {}
               group)]
@@ -543,6 +571,7 @@
                    {:ok? true :value (read-result fdef sf fpath (lookup-field-value ectx fdef concrete-type
                                                                                     field-name parent-val))}
                    (catch Exception t
+                     (rethrow-if-abort! t)
                      {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
         {}
         group))))
@@ -617,6 +646,7 @@
                 (assoc base-meta :null? true)
                 (assoc base-meta :value ser)))
             (catch Exception t
+              (rethrow-if-abort! t)
               (vswap! field-errors assoc (vec path) (mask-exception ectx t path nil))
               (assoc base-meta :null? true)))
 
@@ -892,6 +922,7 @@
                 [v rollback?] (generics/resolve-result fdef unwrapped)]
             {:ok? true :value (check-list-max! sf fpath v) :ctx-updates ctx-updates :rollback? rollback?})
           (catch Exception t
+            (rethrow-if-abort! t)
             {:ok? false :value nil :error (mask-exception ectx t fpath step)}))]
     (when on-event (emit-step! on-event step :mutation 1 t0 {0 outcome}))
     (if (:ok? outcome)
@@ -984,6 +1015,7 @@
                   (:rollback? r) (:node r)
                   :else node))
               (catch Exception t
+                (rethrow-if-abort! t)
                 (if (:grafir/mutation-rollback (ex-data t))
                   (let [r @result]
                     (if (and (:rollback? r) (not (:failed? r))) (:node r) null-node))

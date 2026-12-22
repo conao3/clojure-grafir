@@ -564,3 +564,91 @@
           (is (= [["a" "extra"]] (mapv :path (:errors res))))
           (is (nil? (:data res)))
           (is (= [:save] @calls)))))))
+
+
+(deftest cancellation-and-wrapped-mutation-timeout-test
+  (testing "InterruptedException in a blocking resolver aborts execution with CANCELLED and preserves interrupt flag"
+    (let [started (promise)
+          second-calls (atom 0)
+          s (schema/compile-schema
+              {:auth-mode :permissive
+               :types {:Query {:fields {:first {:type :String
+                                                :resolve (fn [_ _ _]
+                                                           (deliver started true)
+                                                           (Thread/sleep 5000)
+                                                           "one")}
+                                        :second {:type :String
+                                                 :resolve (fn [_ _ _]
+                                                            (swap! second-calls inc)
+                                                            "two")}}}}})
+          outcome (promise)
+          worker (Thread.
+                   (fn []
+                     (let [res (exec/execute s "{ first second }")]
+                       (deliver outcome {:res res
+                                         :interrupted? (.isInterrupted (Thread/currentThread))}))))]
+      (.start worker)
+      (is (true? (deref started 2000 false)))
+      (.interrupt worker)
+      (.join worker 2000)
+      (let [{:keys [res interrupted?]} (deref outcome 100 nil)]
+        (is (nil? (:data res)))
+        (is (= "CANCELLED" (get-in res [:errors 0 :extensions :code])))
+        (is (zero? @second-calls))
+        (is (true? interrupted?)))))
+
+  (testing ":wrap-mutation does not downgrade TIMEOUT or CANCELLED to field null-node or run subsequent mutations"
+    (let [calls (atom [])
+          s (schema/compile-schema
+              {:auth-mode :permissive
+               :types {:Payload {:fields {:ok {:type :Boolean}}}
+                       :Query {:fields {:ok {:type :Boolean :resolve (constantly true)}}}
+                       :Mutation {:fields {:first {:type :Payload
+                                                   :resolve (fn [_ _ _]
+                                                              (swap! calls conj :first)
+                                                              (Thread/sleep 80)
+                                                              {:ok true})}
+                                           :second {:type :Payload
+                                                    :resolve (fn [_ _ _]
+                                                               (swap! calls conj :second)
+                                                               {:ok true})}}}}})
+          ;; Timeout fires in post-mutation selection set inside wrap-mutation thunk:
+          ;; must abort the entire request with {:data nil}, not {:data {:first nil}}.
+          timeout-res (exec/execute s
+                                    "mutation { first { ok } }"
+                                    {:timeout-ms 25
+                                     :wrap-mutation (fn [_ _ thunk] (thunk))})]
+      (is (nil? (:data timeout-res)))
+      (is (= "TIMEOUT" (get-in timeout-res [:errors 0 :extensions :code])))
+      (is (nil? (get-in timeout-res [:errors 0 :path]))))
+
+    ;; Cancellation flag set during :first resolver (without throwing InterruptedException)
+    ;; is consumed by check-deadline! in post-mutation selection set inside wrap-mutation:
+    ;; must abort immediately and NEVER execute :second.
+    (let [calls (atom [])
+          s (schema/compile-schema
+              {:auth-mode :permissive
+               :types {:Payload {:fields {:ok {:type :Boolean}}}
+                       :Query {:fields {:ok {:type :Boolean :resolve (constantly true)}}}
+                       :Mutation {:fields {:first {:type :Payload
+                                                   :resolve (fn [_ _ _]
+                                                              (swap! calls conj :first)
+                                                              (.interrupt (Thread/currentThread))
+                                                              {:ok true})}
+                                           :second {:type :Payload
+                                                    :resolve (fn [_ _ _]
+                                                               (swap! calls conj :second)
+                                                               {:ok true})}}}}})
+          outcome (promise)
+          worker (Thread.
+                   (fn []
+                     (deliver outcome
+                              (exec/execute s
+                                            "mutation { first { ok } second { ok } }"
+                                            {:wrap-mutation (fn [_ _ thunk] (thunk))}))))]
+      (.start worker)
+      (.join worker 2000)
+      (let [res (deref outcome 100 nil)]
+        (is (nil? (:data res)))
+        (is (= "CANCELLED" (get-in res [:errors 0 :extensions :code])))
+        (is (= [:first] @calls))))))
