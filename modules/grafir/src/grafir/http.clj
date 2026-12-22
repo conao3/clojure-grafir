@@ -369,6 +369,12 @@
   [opts s context-label]
   (try
     (read-json-str opts s)
+    (catch StackOverflowError _
+      (throw (ex-info (str "Malformed JSON in " context-label)
+                      {:grafir/error-kind :malformed-json
+                       :grafir/http-status 400
+                       :grafir/public? true
+                       :extensions {:code "BAD_USER_INPUT"}})))
     (catch Exception _
       (throw (ex-info (str "Malformed JSON in " context-label)
                       {:grafir/error-kind :malformed-json
@@ -600,6 +606,8 @@
   (when-let [value (search-param-once pairs param-name)]
     (let [parsed (try
                    (read-json-str opts value)
+                   (catch StackOverflowError _
+                     (throw (apollo-bad-request (str "The " param-name " search parameter contains invalid JSON."))))
                    (catch Exception _
                      (throw (apollo-bad-request (str "The " param-name " search parameter contains invalid JSON.")))))]
       (when-not (map? parsed)
@@ -619,6 +627,12 @@
                    {}
                    (try
                      (read-json-str opts text)
+                     (catch StackOverflowError _
+                       (throw (ex-info "Malformed JSON in request body"
+                                       {:grafir/error-kind :malformed-json
+                                        :grafir/http-status 400
+                                        :grafir/public? true
+                                        :extensions {:code "BAD_REQUEST"}})))
                      (catch Exception _
                        (throw (ex-info "Malformed JSON in request body"
                                        {:grafir/error-kind :malformed-json
@@ -952,7 +966,8 @@
                         (try
                           {:request gql-req
                            :plan (plan-gql-request schema opts request gql-req ctx deadline-ns)}
-                          (catch Exception t
+                          (catch Throwable t
+                            (exec/rethrow-if-fatal! t)
                             {:request gql-req :error t})))
                       gql-reqs)
         total (reduce + 0 (keep #(get-in % [:plan :plan/cost-bound]) entries))]
@@ -998,7 +1013,8 @@
         (throw (not-acceptable (or media-types default-media-types))))
       {:gql-req gql-req
        :ctx (if (fn? context-fn) (context-fn request) {})})
-    (catch Exception t
+    (catch Throwable t
+      (exec/rethrow-if-fatal! t)
       (throw (http-stage-error t)))))
 
 
@@ -1013,7 +1029,8 @@
                               (when (some? (:budget opts))
                                 (budget/enforce! [p] (:budget opts)))
                               p)
-                            (catch Exception t
+                            (catch Throwable t
+                              (exec/rethrow-if-fatal! t)
                               (throw (ex-info (or (.getMessage t) "GraphQL request error")
                                               {::graphql-stage t ::ctx ctx}
                                               t))))
@@ -1126,7 +1143,8 @@
          (try
            (let [enriched (compute-request-plan schema opts request)]
              (handler enriched))
-           (catch Exception t
+           (catch Throwable t
+             (exec/rethrow-if-fatal! t)
              (stage-error-response opts request media-type t))))))))
 
 
@@ -1304,5 +1322,6 @@
                                              :adapter-ctx adapter-ctx
                                              :error-locations? (:error-locations? opts)})]
               (result-response opts media-type exec-result))))
-        (catch Exception t
+        (catch Throwable t
+          (exec/rethrow-if-fatal! t)
           (stage-error-response opts request media-type t))))))

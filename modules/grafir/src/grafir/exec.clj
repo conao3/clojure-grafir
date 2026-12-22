@@ -55,8 +55,19 @@
             cause)))
 
 
+(defn rethrow-if-fatal!
+  "Rethrows fatal JVM errors (ThreadDeath and VirtualMachineError other than
+   StackOverflowError) that must never be caught by request or field boundaries."
+  [^Throwable t]
+  (when (or (instance? ThreadDeath t)
+            (and (instance? VirtualMachineError t)
+                 (not (instance? StackOverflowError t))))
+    (throw t)))
+
+
 (defn- rethrow-if-abort!
   [^Throwable t]
+  (rethrow-if-fatal! t)
   (when (instance? InterruptedException t)
     (.interrupt (Thread/currentThread))
     (throw (cancelled-error t)))
@@ -100,7 +111,9 @@
   (when (and (fn? on-error) (not (public-exception? t)))
     (try
       (on-error (assoc info :throwable t))
-      (catch Exception _ nil))))
+      (catch Throwable hook-err
+        (rethrow-if-fatal! hook-err)
+        nil))))
 
 
 (defn- mask-exception
@@ -173,7 +186,11 @@
 
 (defn- format-pre-exec-error
   [on-error phase ^Throwable t]
-  (let [[errors public?] (format-request-errors t)]
+  (rethrow-if-fatal! t)
+  (let [t (if (instance? InterruptedException t)
+            (do (.interrupt (Thread/currentThread)) (cancelled-error t))
+            t)
+        [errors public?] (format-request-errors t)]
     (when-not public?
       (report-error! on-error t {:phase phase}))
     errors))
@@ -464,7 +481,7 @@
                                     :__type (introspection/introspect-type schema ctx (:name (:args sf)))
                                     nil)]
                             (assoc acc inst-idx {:ok? true :value v}))
-                          (catch Exception t
+                          (catch Throwable t
                             (rethrow-if-abort! t)
                             (assoc acc inst-idx {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                       {}
@@ -497,7 +514,7 @@
                                (try
                                  (let [pk (batch-parent-key-value ectx raw-res parent-type pk-field parent-val)]
                                    {:ok? true :value (read-result first-fdef sf fpath (get raw-res pk))})
-                                 (catch Exception t
+                                 (catch Throwable t
                                    (rethrow-if-abort! t)
                                    {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                       {}
@@ -507,12 +524,12 @@
                       (assoc acc inst-idx
                              (try
                                {:ok? true :value (read-result first-fdef sf fpath raw-res)}
-                               (catch Exception t
+                               (catch Throwable t
                                  (rethrow-if-abort! t)
                                  {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                     {}
                     group)))
-              (catch Exception t
+              (catch Throwable t
                 (rethrow-if-abort! t)
                 (fail-all t)))]
         (emit-step! on-event step (:step/kind step) (count parent-rows) t0 res-map)
@@ -532,12 +549,12 @@
                     (assoc acc inst-idx
                            (try
                              {:ok? true :value (read-result first-fdef sf fpath (lookup parent-val))}
-                             (catch Exception t
+                             (catch Throwable t
                                (rethrow-if-abort! t)
                                {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
                   {}
                   group))
-              (catch Exception t
+              (catch Throwable t
                 (rethrow-if-abort! t)
                 (fail-all t)))]
         (emit-step! on-event step :batch-resolve (count unique-parents) t0 res-map)
@@ -554,7 +571,7 @@
                 (try
                   (let [[v _] (unwrap-resolver-result (resolve-fn ctx args parent-val))]
                     (assoc acc inst-idx {:ok? true :value (read-result first-fdef sf fpath v)}))
-                  (catch Exception t
+                  (catch Throwable t
                     (rethrow-if-abort! t)
                     (assoc acc inst-idx {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
               {}
@@ -570,7 +587,7 @@
                  (try
                    {:ok? true :value (read-result fdef sf fpath (lookup-field-value ectx fdef concrete-type
                                                                                     field-name parent-val))}
-                   (catch Exception t
+                   (catch Throwable t
                      (rethrow-if-abort! t)
                      {:ok? false :value nil :error (mask-exception ectx t fpath step)}))))
         {}
@@ -645,7 +662,7 @@
               (if (nil? ser)
                 (assoc base-meta :null? true)
                 (assoc base-meta :value ser)))
-            (catch Exception t
+            (catch Throwable t
               (rethrow-if-abort! t)
               (vswap! field-errors assoc (vec path) (mask-exception ectx t path nil))
               (assoc base-meta :null? true)))
@@ -921,7 +938,7 @@
                 [unwrapped ctx-updates] (unwrap-resolver-result raw)
                 [v rollback?] (generics/resolve-result fdef unwrapped)]
             {:ok? true :value (check-list-max! sf fpath v) :ctx-updates ctx-updates :rollback? rollback?})
-          (catch Exception t
+          (catch Throwable t
             (rethrow-if-abort! t)
             {:ok? false :value nil :error (mask-exception ectx t fpath step)}))]
     (when on-event (emit-step! on-event step :mutation 1 t0 {0 outcome}))
@@ -1014,7 +1031,7 @@
                   (:failed? r) null-node
                   (:rollback? r) (:node r)
                   :else node))
-              (catch Exception t
+              (catch Throwable t
                 (rethrow-if-abort! t)
                 (if (:grafir/mutation-rollback (ex-data t))
                   (let [r @result]
@@ -1293,7 +1310,7 @@
                                       :depth (:plan/depth p)})
                      p))]
              {:ok? true :plan compiled-plan})
-           (catch Exception t
+           (catch Throwable t
              {:ok? false :errors (format-pre-exec-error on-error :plan t)}))]
      (if-not (:ok? pre-result)
        (do
@@ -1361,7 +1378,7 @@
                              final)]
                  (emit! on-event {:event :shape :duration-ms (elapsed-ms st0)})
                  final)
-               (catch Exception t
+               (catch Throwable t
                  {:data nil
                   :errors (format-pre-exec-error on-error :execute t)}))]
          (emit! on-event {:event :complete

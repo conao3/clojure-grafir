@@ -366,3 +366,31 @@
         (is (= 413 (:status resp)))
         (is (= "PAYLOAD_TOO_LARGE" (get-in (parse-body resp) [:errors 0 :extensions :code])))
         (is (empty? @errors-seen))))))
+
+
+(deftest http-throwable-and-deep-json-test
+  (testing "deeply nested JSON body triggers HTTP 400 BAD_USER_INPUT instead of uncaught StackOverflowError"
+    (let [errors-seen (atom [])
+          handler (http/ring-handler {:schema test-schema
+                                      :on-error #(swap! errors-seen conj %)})
+          deep-json (apply str (repeat 50000 "["))
+          resp (handler {:request-method :post
+                         :headers {"content-type" "application/json"
+                                   "accept" "application/graphql-response+json"}
+                         :body deep-json})]
+      (is (= 400 (:status resp)))
+      (is (= "BAD_USER_INPUT" (get-in (parse-body resp) [:errors 0 :extensions :code])))
+      (is (empty? @errors-seen))))
+
+  (testing "AssertionError in :context-fn is caught as HTTP 500 and reported once to :on-error"
+    (let [errors-seen (atom [])
+          handler (http/ring-handler {:schema test-schema
+                                      :context-fn (fn [_] (assert false "ctx boom"))
+                                      :on-error #(swap! errors-seen conj %)})
+          resp (handler {:request-method :post
+                         :headers {"content-type" "application/json"}
+                         :body (json/write-str {:query "{ hello }"})})]
+      (is (= 500 (:status resp)))
+      (is (= "INTERNAL_SERVER_ERROR" (get-in (parse-body resp) [:errors 0 :extensions :code])))
+      (is (= 1 (count @errors-seen)))
+      (is (instance? AssertionError (:throwable (first @errors-seen)))))))

@@ -652,3 +652,28 @@
         (is (nil? (:data res)))
         (is (= "CANCELLED" (get-in res [:errors 0 :extensions :code])))
         (is (= [:first] @calls))))))
+
+
+(deftest non-exception-throwable-boundary-test
+  (testing "AssertionError and StackOverflowError in resolvers are masked and reported to :on-error"
+    (let [seen (atom [])
+          recurse (fn recurse
+                    [n]
+                    (if (zero? n) "done" (str (recurse (dec n)))))
+          s (schema/compile-schema
+              {:auth-mode :permissive
+               :types {:Query {:fields {:ok {:type :String :resolve (constantly "fine")}
+                                        :badAssert {:type :String
+                                                    :resolve (fn [_ _ _]
+                                                               (assert false "invariant broken"))}
+                                        :badStack {:type :String
+                                                   :resolve (fn [_ _ _]
+                                                              (recurse 100000))}}}}})
+          res (exec/execute s "{ ok badAssert badStack }" {:on-error #(swap! seen conj %)})]
+      (is (= {:ok "fine" :badAssert nil :badStack nil} (:data res)))
+      (is (= 2 (count (:errors res))))
+      (is (= #{["badAssert"] ["badStack"]} (into #{} (map :path) (:errors res))))
+      (is (every? #(= "INTERNAL_SERVER_ERROR" (get-in % [:extensions :code])) (:errors res)))
+      (is (= 2 (count @seen)))
+      (is (some #(instance? AssertionError (:throwable %)) @seen))
+      (is (some #(instance? StackOverflowError (:throwable %)) @seen)))))
