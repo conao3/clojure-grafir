@@ -136,6 +136,18 @@
     (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) bytes)))
 
 
+(def default-max-cursor-length
+  "Default upper bound on encoded Base64 cursor string length."
+  4096)
+
+
+(defn- cursor-scalar?
+  [v]
+  (and (some? v)
+       (not (coll? v))
+       (not (.isArray (class v)))))
+
+
 (defn decode-cursor
   "Decodes a URL-safe Base64 cursor string back into a Clojure map with keyword keys.
    Throws a public BAD_USER_INPUT ex-info on malformed cursor input."
@@ -143,6 +155,9 @@
   (when-not (and (string? cursor-str) (seq cursor-str))
     (throw (bad-user-input "Invalid cursor: expected non-empty string"
                            :invalid-cursor {})))
+  (when (> (.length ^String cursor-str) default-max-cursor-length)
+    (throw (bad-user-input (str "Invalid cursor: exceeds maximum length of " default-max-cursor-length)
+                           :invalid-cursor {:max-cursor-length default-max-cursor-length})))
   (try
     (let [bytes (.decode (Base64/getUrlDecoder) ^String cursor-str)
           s (String. bytes StandardCharsets/UTF_8)
@@ -261,6 +276,7 @@
       (or left-col? right-col?)
       (let [[col other] (if left-col? [left right] [right left])
             db-col (resolve-db-col col column-map)
+            pg-type (column-pg-type col-types db-col col)
             v (static-value ctx args other)]
         (cond
           ;; A :ctx/* or :arg/* operand that is nil fails closed (never IS NULL).
@@ -269,7 +285,9 @@
           (nil? v) {:sql (str (types/quote-qualified table-alias db-col) " IS NULL")
                     :params []}
           :else {:sql (str (types/quote-qualified table-alias db-col) " = ?")
-                 :params [(maybe-encode (column-pg-type col-types db-col col) v)]}))
+                 :params [(if (arg-ref? other)
+                            (encode-user-value pg-type v :invalid-argument)
+                            (maybe-encode pg-type v))]}))
 
       :else
       (let [lv (static-value ctx args left)
@@ -304,9 +322,13 @@
                           {:grafir/error :non-sql-auth-predicate
                            :rule node}))
           :else
-          {:sql (str (types/quote-qualified table-alias db-col)
-                     " = ANY(?::" (types/pg-type-sql pg-type) "[])")
-           :params [(types/pg-array pg-type (deterministic-values coll))]}))
+          (let [vals (deterministic-values coll)
+                vals (if (arg-ref? rhs)
+                       (mapv #(encode-user-value pg-type % :invalid-argument) vals)
+                       vals)]
+            {:sql (str (types/quote-qualified table-alias db-col)
+                       " = ANY(?::" (types/pg-type-sql pg-type) "[])")
+             :params [(types/pg-array pg-type vals)]})))
 
       (and rhs-col? (not lhs-col?))
       (let [db-col (resolve-db-col rhs column-map)
@@ -321,7 +343,9 @@
                            :rule node}))
           :else
           {:sql (str "? = ANY(" (types/quote-qualified table-alias db-col) ")")
-           :params [(maybe-encode elem-type v)]}))
+           :params [(if (arg-ref? lhs)
+                      (encode-user-value elem-type v :invalid-argument)
+                      (maybe-encode elem-type v))]}))
 
       (and lhs-col? rhs-col?)
       (non-sql-rule! node)
@@ -560,6 +584,15 @@
                              error-kw {:op :in :max-in-values max-in-values})))))
 
 
+(defn- trailing-backslashes
+  ^long [^String s]
+  (loop [i (dec (.length s))
+         cnt 0]
+    (if (and (>= i 0) (= \\ (.charAt s i)))
+      (recur (unchecked-dec i) (unchecked-inc cnt))
+      cnt)))
+
+
 (defn- check-ilike-pattern!
   [^String pattern op max-ilike-length max-ilike-wildcards error-kw]
   (let [max-len (or max-ilike-length default-max-ilike-length)
@@ -570,7 +603,10 @@
                              error-kw {:op op :max-ilike-length max-len})))
     (when (> wildcards (long max-wild))
       (throw (bad-user-input (str "Operator " op " pattern exceeds the maximum of " max-wild " wildcards")
-                             error-kw {:op op :max-ilike-wildcards max-wild})))))
+                             error-kw {:op op :max-ilike-wildcards max-wild})))
+    (when (odd? (trailing-backslashes pattern))
+      (throw (bad-user-input (str "Operator " op " pattern must not end with an unescaped backslash")
+                             error-kw {:op op})))))
 
 
 (defn- compile-single-filter
@@ -620,14 +656,21 @@
                       :params (mapv (fn [c]
                                       (encode-user-value (or (get col-types c) :text) val error-kw))
                                     cols)}))
-      (:< :<= :> :>= :ilike)
+      :ilike (cond
+               (nil? val) false-sql
+               (not (string? val))
+               (throw (bad-user-input (str "Filter operator :ilike expects a string, got: " (pr-str val))
+                                      error-kw {:op :ilike}))
+               :else
+               (do
+                 (check-ilike-pattern! val :ilike max-ilike-length max-ilike-wildcards error-kw)
+                 {:sql (str col-sql " ILIKE ?")
+                  :params [(enc val)]}))
+      (:< :<= :> :>=)
       (if (nil? val)
         false-sql
-        (do
-          (when (and (= :ilike op) (string? val))
-            (check-ilike-pattern! val :ilike max-ilike-length max-ilike-wildcards error-kw))
-          {:sql (str col-sql " " (get op->sql op) " ?")
-           :params [(enc val)]})))))
+        {:sql (str col-sql " " (get op->sql op) " ?")
+         :params [(enc val)]}))))
 
 
 (defn- normalize-input-key
@@ -868,8 +911,11 @@
   (let [decoded (if (string? cursor) (decode-cursor cursor) cursor)
         _ (when-not (and (map? decoded) (some? (:pk decoded)))
             (throw (bad-user-input "Cursor must contain :pk" :invalid-cursor {})))
+        raw-pk (:pk decoded)
+        _ (when-not (cursor-scalar? raw-pk)
+            (throw (bad-user-input "Cursor :pk must be a scalar value" :invalid-cursor {})))
         pk-col-sql (types/quote-qualified table-alias pk)
-        pk-val (encode-user-value pk-type (:pk decoded) :invalid-cursor)
+        pk-val (encode-user-value pk-type raw-pk :invalid-cursor)
         {:keys [column dir pg-type]} sort-info
         cmp (if (= :desc dir) "<" ">")]
     (if (= column pk)
@@ -880,6 +926,8 @@
           (throw (bad-user-input "Cursor must contain :v for non-PK sort" :invalid-cursor {})))
         (let [sort-col-sql (types/quote-qualified table-alias column)
               raw-v (:v decoded)]
+          (when (and (some? raw-v) (not (cursor-scalar? raw-v)))
+            (throw (bad-user-input "Cursor :v must be a scalar value or null" :invalid-cursor {})))
           (if (nil? raw-v)
             ;; Inside the trailing NULL group only the pk tiebreaker advances.
             {:sql (str "(" sort-col-sql " IS NULL AND " pk-col-sql " > ?)")

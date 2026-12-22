@@ -9,6 +9,7 @@
     [clojure.test :refer [deftest is testing use-fixtures]]
     [grafir.core :as grafir]
     [grafir.pg.core :as pg]
+    [grafir.pg.exec :as pg-exec]
     [next.jdbc :as jdbc]
     [next.jdbc.result-set :as rs])
   (:import
@@ -546,3 +547,57 @@
     (testing "the response keeps each parent's exact key value"
       (is (= [(str a-alice) (str a-bob) (str/upper-case (str a-bob)) "not-a-uuid" (str a-carol)]
              (mapv :id (get-in res [:data :writers])))))))
+
+
+(deftest ^:integration scoped-and-consistent-read-timeout-live-test
+  (testing "FB-54: run-with-scoped-timeout preserves a shorter parent transaction statement_timeout"
+    (jdbc/with-transaction [tx *ds*]
+                           (jdbc/execute-one! tx ["SELECT set_config('statement_timeout', '40ms', true)"])
+                           (let [rows (pg-exec/execute-sql tx ["SELECT current_setting('statement_timeout') AS st"]
+                                                           {:timeout-ms 5000})]
+                             (is (= "40ms" (:st (first rows)))))
+                           (is (= "40ms" (:st (jdbc/execute-one! tx ["SELECT current_setting('statement_timeout') AS st"]
+                                                                 {:builder-fn rs/as-unqualified-maps}))))
+                           (try
+                             (pg-exec/execute-sql tx ["SELECT pg_sleep(0.2)"] {:timeout-ms 5000})
+                             (is false "Expected statement_timeout cancellation")
+                             (catch clojure.lang.ExceptionInfo e
+                               (is (= "57014" (:sql-state (ex-data e))))))
+                           (.rollback tx)))
+
+  (testing "FB-54: consistent-read transaction updates statement_timeout to remaining budget before each step"
+    (jdbc/execute! *ds* ["CREATE OR REPLACE VIEW v_slow_articles AS SELECT id, author_id, title, (CASE WHEN pg_sleep(0.12) IS NOT NULL THEN 1 END) AS dummy FROM f_articles"])
+    (try
+      (let [seen (atom [])
+            s (grafir/compile-schema
+                {:adapters {:pg (pg/adapter {:pg/datasource *ds* :pg/consistent-read? true})}
+                 :auth-mode :permissive
+                 :types {:SlowArticle {:kind :object
+                                       :adapter :pg
+                                       :pg/table :v_slow_articles
+                                       :pg/pk-type :uuid
+                                       :fields {:id {:type [:non-null :ID] :pg/type :uuid}
+                                                :title {:type [:non-null :String] :pg/type :text}}}
+                         :Author {:kind :object
+                                  :adapter :pg
+                                  :pg/table :f_authors
+                                  :pg/pk-type :uuid
+                                  :fields {:id {:type [:non-null :ID] :pg/type :uuid}
+                                           :name {:type [:non-null :String] :pg/type :text}
+                                           :articles {:type [:list :SlowArticle]
+                                                      :max 10
+                                                      :pg/fk :author_id
+                                                      :pg/parent-key :id}}}
+                         :Query {:fields {:authors {:type [:list :Author]
+                                                    :adapter :pg}}}}})
+            res (grafir/execute s "{ authors { name articles { title } } }"
+                                {:timeout-ms 220
+                                 :on-error #(swap! seen conj %)
+                                 :on-event (fn [{:keys [event step-id]}]
+                                             (when (and (= :step event) (= 0 step-id))
+                                               (Thread/sleep 170)))})]
+        (is (seq (:errors res)))
+        (is (= 1 (count @seen)))
+        (is (= "57014" (:sql-state (ex-data (:throwable (first @seen)))))))
+      (finally
+        (jdbc/execute! *ds* ["DROP VIEW IF EXISTS v_slow_articles"])))))

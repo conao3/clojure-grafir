@@ -93,23 +93,41 @@
     (let [col (if (map? fspec) (or (:column fspec) fk) fspec)]
       (types/validate-ident! col))
     (when (map? fspec)
-      (when-let [op (:op fspec)]
-        (validate-filter-op! fk op))
-      (when-let [ops (:ops fspec)]
-        (doseq [op ops]
-          (validate-filter-op! fk op)))
-      (when-let [cols (:columns fspec)]
-        (when-not (and (sequential? cols) (seq cols))
-          (throw (ex-info (str ":columns on filter " fk " must be a non-empty vector")
+      (let [has-op? (contains? fspec :op)
+            has-ops? (contains? fspec :ops)
+            op (:op fspec)
+            ops (:ops fspec)]
+        (when (and has-op? has-ops?)
+          (throw (ex-info (str "Filter " fk " cannot specify both :op and :ops")
                           {:grafir/error :invalid-filter-spec
                            :filter fk})))
-        (run! types/validate-ident! cols))
-      (when (and (= :ilike-any (:op fspec)) (empty? (:columns fspec)))
-        (throw (ex-info (str "Filter " fk " with :op :ilike-any requires :columns")
-                        {:grafir/error :invalid-filter-spec
-                         :filter fk})))
-      (when-let [pt (:pg-type fspec)]
-        (types/validate-pg-type! pt))))
+        (when (and (nil? op) (nil? ops))
+          (throw (ex-info (str "Filter " fk " map specification must declare either :op or :ops")
+                          {:grafir/error :invalid-filter-spec
+                           :filter fk})))
+        (when (some? op)
+          (validate-filter-op! fk op))
+        (when (some? ops)
+          (when-not (and (coll? ops) (seq ops))
+            (throw (ex-info (str "Filter " fk " :ops must be a non-empty collection of operators")
+                            {:grafir/error :invalid-filter-spec
+                             :filter fk})))
+          (doseq [o ops]
+            (validate-filter-op! fk o)))
+        (when-let [cols (:columns fspec)]
+          (when-not (and (sequential? cols) (seq cols))
+            (throw (ex-info (str ":columns on filter " fk " must be a non-empty vector")
+                            {:grafir/error :invalid-filter-spec
+                             :filter fk})))
+          (run! types/validate-ident! cols))
+        (when (and (or (= :ilike-any op)
+                       (and (coll? ops) (contains? (set ops) :ilike-any)))
+                   (empty? (:columns fspec)))
+          (throw (ex-info (str "Filter " fk " with :ilike-any requires :columns")
+                          {:grafir/error :invalid-filter-spec
+                           :filter fk})))
+        (when-let [pt (:pg-type fspec)]
+          (types/validate-pg-type! pt)))))
   filters-spec)
 
 
@@ -193,6 +211,129 @@
 (defn- resolver-field?
   [fdef]
   (or (some? (:resolve fdef)) (some? (:batch-resolve fdef))))
+
+
+(defn- raw-node-column-types
+  "Extracts known column and field PostgreSQL types from a raw (uncompiled)
+   node type definition in schema-opts :all-types."
+  [node-raw pk pk-type]
+  (let [raw-cols (reduce-kv
+                   (fn [acc col spec]
+                     (let [pt (if (map? spec) (or (:pg/type spec) (:pg-type spec)) spec)]
+                       (cond-> acc (some? pt) (assoc col pt))))
+                   {}
+                   (:pg/columns node-raw))
+        from-fields (reduce-kv
+                      (fn [acc fk fdef]
+                        (let [pt (:pg/type fdef)
+                              col (or (:pg/column fdef) fk)]
+                          (cond-> acc
+                            (some? pt) (assoc fk pt col pt))))
+                      raw-cols
+                      (:fields node-raw))]
+    (cond-> from-fields
+      (some? pk-type) (assoc pk pk-type))))
+
+
+(defn- validate-cursor-column-types!
+  "Validates at schema compile time that a cursor-enabled :pg field has known
+   PostgreSQL types for its primary key and every :pg/sorts column."
+  [ctx-str type-name field-name field-def pg-sorts connection? all-types]
+  (when (seq all-types)
+    (let [target-name (schema/unwrap-type (:type field-def))
+          target-raw (get all-types target-name)
+          node-raw (if connection?
+                     (let [edges-t (get-in target-raw [:fields :edges :type])
+                           edge-raw (when edges-t (get all-types (schema/unwrap-type edges-t)))
+                           node-t (get-in edge-raw [:fields :node :type])]
+                       (when node-t (get all-types (schema/unwrap-type node-t))))
+                     target-raw)]
+      (when (map? node-raw)
+        (let [pk (or (:pg/pk field-def) (:pg/pk node-raw) :id)
+              pk-type (or (:pg/pk-type field-def) (:pg/pk-type node-raw))
+              known-types (raw-node-column-types node-raw pk pk-type)]
+          (when-not (contains? known-types pk)
+            (throw (ex-info (str "Cursor pagination on " ctx-str
+                                 " requires a known PostgreSQL type for primary key " (pr-str pk)
+                                 " (declare :pg/pk-type on the node type or :pg/type on field " (pr-str pk) ")")
+                            {:grafir/error :missing-cursor-column-type
+                             :type type-name
+                             :field field-name
+                             :column pk})))
+          (cond
+            (map? pg-sorts)
+            (doseq [[sk sspec] pg-sorts]
+              (let [col (if (map? sspec) (or (:column sspec) sk) sspec)
+                    explicit-pt (when (map? sspec) (:pg-type sspec))]
+                (when-not (or (some? explicit-pt)
+                              (contains? known-types col)
+                              (contains? known-types sk))
+                  (throw (ex-info (str "Cursor pagination on " ctx-str
+                                       " requires a known PostgreSQL type for sort column " (pr-str col)
+                                       " (declare :pg-type in :pg/sorts or :pg/type on the field)")
+                                  {:grafir/error :missing-cursor-column-type
+                                   :type type-name
+                                   :field field-name
+                                   :sort sk
+                                   :column col})))))
+
+            (or (set? pg-sorts) (sequential? pg-sorts))
+            (doseq [sk pg-sorts]
+              (when-not (contains? known-types sk)
+                (throw (ex-info (str "Cursor pagination on " ctx-str
+                                     " requires a known PostgreSQL type for sort column " (pr-str sk)
+                                     " (declare :pg-type in :pg/sorts or :pg/type on the field)")
+                                {:grafir/error :missing-cursor-column-type
+                                 :type type-name
+                                 :field field-name
+                                 :sort sk
+                                 :column sk}))))))))))
+
+
+(defn- validate-type-auth-fields!
+  "Rejects :auth rules on a :pg type (or its fields) whose auth/required-fields
+   reference a physical :pg/column or undeclared column absent from both
+   :fields and :pg/columns."
+  [type-name type-def pg-columns policies]
+  (let [fields (or (:fields type-def) {})
+        pg-col-map (or pg-columns {})
+        physical-col->field
+        (into {}
+              (keep (fn [[fk fdef]]
+                      (let [col (or (get-in fdef [:adapter-meta :pg/column])
+                                    (:pg/column fdef))]
+                        (when (and (some? col)
+                                   (not (contains? fields col))
+                                   (not (contains? pg-col-map col)))
+                          [col fk]))))
+              fields)
+        has-table? (some? (:pg/table type-def))
+        check-rule!
+        (fn [rule location]
+          (when (some? rule)
+            (doseq [req (sort-by name (auth/required-fields rule policies))]
+              (cond
+                (contains? physical-col->field req)
+                (let [mapped-field (get physical-col->field req)]
+                  (throw (ex-info (str ":auth rule on " location " references physical :pg/column "
+                                       (pr-str req) " instead of field " (pr-str mapped-field)
+                                       " (use " (pr-str mapped-field) " or declare " (pr-str req) " in :pg/columns)")
+                                  {:grafir/error :unknown-auth-field
+                                   :type type-name
+                                   :column req
+                                   :field mapped-field})))
+
+                (and has-table?
+                     (not (contains? fields req))
+                     (not (contains? pg-col-map req)))
+                (throw (ex-info (str ":auth rule on " location " references undeclared field "
+                                     (pr-str req) " (declare it in :fields or :pg/columns on " (name type-name) ")")
+                                {:grafir/error :unknown-auth-field
+                                 :type type-name
+                                 :column req}))))))]
+    (check-rule! (:auth type-def) (name type-name))
+    (doseq [[fk fdef] fields]
+      (check-rule! (:auth fdef) (str (name type-name) "." (name fk))))))
 
 
 ;; ---------------------------------------------------------------------------
@@ -709,6 +850,7 @@
         (types/validate-ident! pk)
         (when (some? pk-type)
           (types/validate-pg-type! pk-type))
+        (validate-type-auth-fields! type-name type-def pg-columns policies)
         (when (some? row-authz)
           (auth/validate-rule row-authz policies)
           (pg-sql/validate-sql-rule! row-authz policies)
@@ -822,7 +964,14 @@
                                 {:grafir/error :unmapped-pg-arg
                                  :type type-name
                                  :field field-name
-                                 :arg ak})))))
+                                 :arg ak}))))
+            (when (and (contains? (pg-sql/pagination-modes pg-pagination) :cursor)
+                       (or (true? connection?)
+                           (some? pg-pagination)
+                           (contains? field-args :cursor)
+                           (contains? field-args :after)))
+              (validate-cursor-column-types! ctx-str type-name field-name field-def
+                                             pg-sorts (true? connection?) (:all-types schema-opts))))
           (cond-> {:pg/column (or pg-col field-name)}
             (some? pg-type) (assoc :pg/type pg-type)
             (some? pg-table) (assoc :pg/table pg-table)

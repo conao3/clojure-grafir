@@ -396,3 +396,53 @@
           (is (= :invalid-filter (:grafir/error (ex-data e))))
           (is (true? (:grafir/public? (ex-data e))))
           (is (= "BAD_USER_INPUT" (get-in (ex-data e) [:extensions :code]))))))))
+
+
+(deftest cursor-ilike-and-auth-arg-boundary-test
+  (let [bad-code (fn [thunk]
+                   (try
+                     (thunk)
+                     nil
+                     (catch clojure.lang.ExceptionInfo e
+                       (when (:grafir/public? (ex-data e))
+                         (get-in (ex-data e) [:extensions :code])))))]
+    (testing "FB-53: rejects oversized cursors and non-scalar :pk / :v cursor fields with BAD_USER_INPUT"
+      (let [oversized (apply str (repeat 5000 "A"))
+            non-scalar-pk (.encodeToString (java.util.Base64/getUrlEncoder)
+                                           (.getBytes "{\"pk\":{\"nested\":1}}" java.nio.charset.StandardCharsets/UTF_8))
+            non-scalar-v (.encodeToString (java.util.Base64/getUrlEncoder)
+                                          (.getBytes "{\"pk\":\"11111111-1111-1111-1111-111111111111\",\"v\":[1,2]}"
+                                                     java.nio.charset.StandardCharsets/UTF_8))]
+        (is (= "BAD_USER_INPUT" (bad-code #(pg/decode-cursor oversized))))
+        (is (= "BAD_USER_INPUT"
+               (bad-code #(pg/compile-root-select
+                            {:table :posts :pk :id :pk-type :text :columns [:id]
+                             :cursor non-scalar-pk}))))
+        (is (= "BAD_USER_INPUT"
+               (bad-code #(pg/compile-root-select
+                            {:table :posts :pk :id :pk-type :uuid
+                             :columns [{:field :id :pg-type :uuid} {:field :title :pg-type :text}]
+                             :sorts-spec {:title {:column :title :pg-type :text}}
+                             :sort {:by :title :dir :asc}
+                             :cursor non-scalar-v}))))))
+
+    (testing "FB-56: rejects non-string :ilike values and trailing odd backslashes while allowing even backslashes"
+      (let [fspec {:name {:column :name :op :ilike :pg-type :text}
+                   :any {:columns [:name :bio] :op :ilike-any}}]
+        (is (= "BAD_USER_INPUT" (bad-code #(sql/compile-filters fspec {:name 123} :_t {}))))
+        (is (= "BAD_USER_INPUT" (bad-code #(sql/compile-filters fspec {:name "abc\\"} :_t {}))))
+        (is (= "BAD_USER_INPUT" (bad-code #(sql/compile-filters fspec {:name "abc\\\\\\"} :_t {}))))
+        (is (= "BAD_USER_INPUT" (bad-code #(sql/compile-filters fspec {:any "abc\\"} :_t {:name :text :bio :text}))))
+        (is (= [{:sql "\"_t\".\"name\" ILIKE ?" :params ["abc\\\\"]}]
+               (sql/compile-filters fspec {:name "abc\\\\"} :_t {})))))
+
+    (testing "FB-56: authorization predicates encode :arg/* operands via encode-user-value (BAD_USER_INPUT on invalid client input)"
+      (let [opts {:table-alias :_t
+                  :column-map {}
+                  :col-types {:org_id :uuid :tags [:array :uuid]}}]
+        (is (= "BAD_USER_INPUT"
+               (bad-code #(sql/compile-auth-pred [:= :org_id :arg/org] {} (assoc opts :args {:org "not-a-uuid"})))))
+        (is (= "BAD_USER_INPUT"
+               (bad-code #(sql/compile-auth-pred [:in :org_id :arg/orgs] {} (assoc opts :args {:orgs ["not-a-uuid"]})))))
+        (is (= "BAD_USER_INPUT"
+               (bad-code #(sql/compile-auth-pred [:in :arg/tag :tags] {} (assoc opts :args {:tag "not-a-uuid"})))))))))

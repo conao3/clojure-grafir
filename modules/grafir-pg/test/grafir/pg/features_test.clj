@@ -486,3 +486,52 @@
       (is (= (Instant/parse "2026-05-01T10:00:00Z")
              (adapter/read-field-value a {:field-name :createdAtTyped :field-def typed-def}
                                        {:created_at ts}))))))
+
+
+(deftest compile-time-auth-cursor-and-filter-spec-validation-test
+  (testing "GC-11: rejects :auth referencing a physical :pg/column absent from :fields and :pg/columns"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo #"physical :pg/column|view_count"
+          (grafir/compile-schema
+            (assoc-in (schema-def) [:types :Article :fields :title :auth] [:= :view_count 0]))))
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo #"undeclared|missing_col"
+          (grafir/compile-schema
+            (assoc-in (schema-def) [:types :Article :auth] [:self :missing_col]))))
+    (is (some? (grafir/compile-schema
+                 (assoc-in (schema-def) [:types :Article :fields :title :auth] [:self :author_id]))))
+    (is (some? (grafir/compile-schema
+                 (assoc-in (schema-def) [:types :Article :fields :title :auth] [:= :viewCount 0])))))
+
+  (testing "FB-53: cursor-enabled fields require known :pg/type on primary key and all :pg/sorts columns"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo #"primary key"
+          (grafir/compile-schema
+            (-> (schema-def)
+                (update-in [:types :Article] dissoc :pg/pk-type)
+                (update-in [:types :Article :fields :id] dissoc :pg/type)))))
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo #"sort column"
+          (grafir/compile-schema
+            (update-in (schema-def) [:types :Article :fields :rating] dissoc :pg/type))))
+    (is (some? (grafir/compile-schema
+                 (-> (schema-def)
+                     (update-in [:types :Article :fields :rating] dissoc :pg/type)
+                     (assoc-in [:types :Query :fields :articles :pg/sorts :rating :pg-type] :int4)
+                     (assoc-in [:types :Query :fields :articleConnection :pg/sorts :rating :pg-type] :int4))))))
+
+  (testing "FB-56: filter map specs require exclusively one of :op or :ops"
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo #"either :op or :ops"
+          (grafir/compile-schema
+            (assoc-in (schema-def) [:types :Query :fields :authors :pg/filters :email] {:column :email}))))
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo #"both :op and :ops"
+          (grafir/compile-schema
+            (assoc-in (schema-def) [:types :Query :fields :authors :pg/filters :email]
+                      {:column :email :op := :ops #{:= :!=}}))))
+    (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo #"non-empty"
+          (grafir/compile-schema
+            (assoc-in (schema-def) [:types :Query :fields :authors :pg/filters :email]
+                      {:column :email :ops #{}}))))))
