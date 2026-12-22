@@ -101,6 +101,11 @@
     v))
 
 
+(defn- map-get
+  [m k]
+  (if (contains? m k) (get m k) (get m (name k))))
+
+
 ;; ---------------------------------------------------------------------------
 ;; Cursors
 ;; ---------------------------------------------------------------------------
@@ -668,17 +673,21 @@
 
               ;; Multiple operators allowed: value may be {:op-kw val, ...}
               (and (some? ops) (map? raw-val))
-              (reduce
-                (fn [acc op-kw]
-                  (let [op-kw (normalize-input-key op-kw)]
-                    (when-not (contains? ops op-kw)
-                      (throw (bad-user-input (str "Filter operator " op-kw " not allowed on " fk)
-                                             :invalid-filter {:filter fk :op op-kw})))
-                    (conj acc (compile-single-filter table-alias column op-kw
-                                                     (or (get raw-val op-kw) (get raw-val (name op-kw)))
-                                                     eff-pg-type fopts))))
-                clauses
-                (sort-by name (keys raw-val)))
+              (do
+                (when (empty? raw-val)
+                  (throw (bad-user-input "Filter operator map cannot be empty"
+                                         :invalid-filter {:filter fk})))
+                (reduce
+                  (fn [acc op-kw]
+                    (let [op-kw (normalize-input-key op-kw)]
+                      (when-not (contains? ops op-kw)
+                        (throw (bad-user-input (str "Filter operator " op-kw " not allowed on " fk)
+                                               :invalid-filter {:filter fk :op op-kw})))
+                      (conj acc (compile-single-filter table-alias column op-kw
+                                                       (map-get raw-val op-kw)
+                                                       eff-pg-type fopts))))
+                  clauses
+                  (sort-by name (keys raw-val))))
 
               ;; Multiple operators allowed with direct scalar value defaults to :=
               (and (some? ops) (contains? ops :=))
@@ -790,11 +799,6 @@
     (keyword? by) by
     (and (string? by) (seq by)) (keyword by)
     :else (invalid-sort! (str "Invalid sort field: " (pr-str by)) {:sort by})))
-
-
-(defn- map-get
-  [m k]
-  (if (contains? m k) (get m k) (get m (name k))))
 
 
 (defn normalize-sort-arg

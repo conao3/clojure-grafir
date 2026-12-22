@@ -372,3 +372,27 @@
         (is (some? (explain s "{ allUsers(filter: {ids: [1, 2, 3]}) { id } }")))
         (is (= "BAD_USER_INPUT"
                (bad-input #(explain s "{ allUsers(filter: {ids: [1, 2, 3, 4, 5, 6]}) { id } }"))))))))
+
+
+(deftest multi-operator-filter-boolean-and-empty-map-test
+  (let [filters-spec {:active {:column :active :ops #{:= :!= :is-null} :pg-type :bool}
+                      :deleted_at {:column :deleted_at :ops #{:is-null} :pg-type :timestamptz}}]
+    (testing "boolean false values are preserved in :ops maps (keyword and string keys)"
+      (is (= [{:sql "\"_t\".\"deleted_at\" IS NOT NULL" :params []}]
+             (sql/compile-filters filters-spec {:deleted_at {:is-null false}} :_t {})))
+      (is (= [{:sql "\"_t\".\"deleted_at\" IS NOT NULL" :params []}]
+             (sql/compile-filters filters-spec {:deleted_at {"is-null" false}} :_t {})))
+      (is (= [{:sql "\"_t\".\"deleted_at\" IS NULL" :params []}]
+             (sql/compile-filters filters-spec {:deleted_at {:is-null true}} :_t {})))
+      (is (= [{:sql "\"_t\".\"active\" = ?" :params [false]}]
+             (sql/compile-filters filters-spec {:active {:= false}} :_t {})))
+      (is (= [{:sql "\"_t\".\"active\" <> ?" :params [false]}]
+             (sql/compile-filters filters-spec {:active {:!= false}} :_t {}))))
+    (testing "empty operator map is rejected with BAD_USER_INPUT"
+      (try
+        (sql/compile-filters filters-spec {:active {}} :_t {})
+        (is false "Expected BAD_USER_INPUT for empty operator map")
+        (catch clojure.lang.ExceptionInfo e
+          (is (= :invalid-filter (:grafir/error (ex-data e))))
+          (is (true? (:grafir/public? (ex-data e))))
+          (is (= "BAD_USER_INPUT" (get-in (ex-data e) [:extensions :code]))))))))
