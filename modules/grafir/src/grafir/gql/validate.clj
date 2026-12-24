@@ -4,6 +4,7 @@
    fragment spreads."
   (:require
     [clojure.set :as set]
+    [grafir.deadline :as deadline]
     [grafir.gql.coerce :as coerce]
     [grafir.gql.parser :as parser]
     [grafir.kernel :as kernel]
@@ -47,20 +48,6 @@
    :args {:name {:name :name
                  :type [:non-null :String]
                  :has-default? false}}})
-
-
-(defn- check-deadline!
-  [deadline-ns]
-  (when (Thread/interrupted)
-    (throw (ex-info "Execution cancelled"
-                    {:grafir/error-kind :cancelled
-                     :grafir/public? true
-                     :extensions {:code "CANCELLED"}})))
-  (when (and deadline-ns (pos? (unchecked-subtract (System/nanoTime) (long deadline-ns))))
-    (throw (ex-info "Execution timed out"
-                    {:grafir/error-kind :timeout
-                     :grafir/public? true
-                     :extensions {:code "TIMEOUT"}}))))
 
 
 (defn- make-ctx
@@ -439,11 +426,11 @@
   [adj deadline-ns]
   (let [cyclic (volatile! #{})]
     (doseq [start (keys adj)]
-      (check-deadline! deadline-ns)
+      (deadline/check! deadline-ns)
       (let [visited (volatile! #{})]
         (letfn [(reaches-start?
                   [node]
-                  (check-deadline! deadline-ns)
+                  (deadline/check! deadline-ns)
                   (let [neighbors (get adj node)]
                     (if (contains? neighbors start)
                       true
@@ -535,11 +522,11 @@
 
 (defn- collect-fields-for-merge
   [vctx parent-type-kw sel-set seen-frags]
-  (check-deadline! (:deadline-ns vctx))
+  (deadline/check! (:deadline-ns vctx))
   (let [fragments @(:fragments vctx)]
     (reduce
       (fn [acc sel]
-        (check-deadline! (:deadline-ns vctx))
+        (deadline/check! (:deadline-ns vctx))
         (case (:kind sel)
           :field
           (let [fdef (lookup-field vctx parent-type-kw (:name sel))]
@@ -583,7 +570,7 @@
     (if (empty? remaining)
       (persistent! acc)
       (let [entry (first remaining)
-            _ (check-deadline! deadline-ns)
+            _ (deadline/check! deadline-ns)
             norm-args (normalize-ast-args (get-in entry [:field :arguments]))
             sig [(:parent-type entry) (get-in entry [:field :name]) norm-args]]
         (if (contains? seen sig)
@@ -630,7 +617,7 @@
 (defn- validate-overlapping-fields-pairs!
   [vctx parent-sel-pairs ^long depth merge-state]
   (let [deadline-ns (:deadline-ns vctx)
-        _ (check-deadline! deadline-ns)
+        _ (deadline/check! deadline-ns)
         [deduped key-vec] (dedupe-parent-sel-pairs (:sel-ids merge-state) parent-sel-pairs)]
     (when (and (seq deduped)
                (not (contains? @(:visited merge-state) key-vec)))
@@ -651,7 +638,7 @@
                 n (count unique-group)]
             (when (> n 1)
               (dotimes [i n]
-                (check-deadline! deadline-ns)
+                (deadline/check! deadline-ns)
                 (let [a (nth unique-group i)
                       pa (:parent-type a)
                       fa (:field a)
@@ -659,7 +646,7 @@
                       na (:norm-args a)
                       pa-kind (:kind (get all-types pa))]
                   (doseq [j (range (inc i) n)]
-                    (check-deadline! deadline-ns)
+                    (deadline/check! deadline-ns)
                     (let [b (nth unique-group j)
                           pb (:parent-type b)
                           fb (:field b)
@@ -784,12 +771,12 @@
 (defn- validate-selection-set!
   [vctx parent-type-kw sel-set depth visited-frags validated-frags var-usages used-frags]
   (when sel-set
-    (check-deadline! (:deadline-ns vctx))
+    (deadline/check! (:deadline-ns vctx))
     (let [fragments @(:fragments vctx)
           all-types (:all-types vctx)
           max-depth (:max-depth vctx)]
       (doseq [sel (:selections sel-set)]
-        (check-deadline! (:deadline-ns vctx))
+        (deadline/check! (:deadline-ns vctx))
         (case (:kind sel)
           :field
           (let [fname (:name sel)

@@ -8,7 +8,9 @@
     [grafir.adapter :as adapter]
     [grafir.pg.core :as pg]
     [grafir.pg.exec :as pg-exec]
-    [grafir.pg.sql :as sql]
+    [grafir.pg.sql.authz :as sql-authz]
+    [grafir.pg.sql.cursor :as sql-cursor]
+    [grafir.pg.sql.filter :as sql-filter]
     [grafir.pg.types :as types]
     [grafir.schema.core :as schema])
   (:import
@@ -155,14 +157,14 @@
                                  :limit 1})
         statements (atom [])
         cursors (atom [])
-        encode sql/encode-cursor
+        encode sql-cursor/encode-cursor
         parents (mapv #(hash-map :id %) [alias pk "invalid" nil alias])]
     (with-redefs [pg-exec/execute-sql (fn [_ [_ key-param & _] _]
                                         (swap! statements conj (:values key-param))
                                         [{:_grafir_parent_key pk :_grafir_cursor_v pk :title "First"}])
-                  sql/encode-cursor (fn [cursor]
-                                      (swap! cursors conj cursor)
-                                      (encode cursor))]
+                  sql-cursor/encode-cursor (fn [cursor]
+                                             (swap! cursors conj cursor)
+                                             (encode cursor))]
       (let [grouped (adapter/execute-step pg-adapter {} step parents)]
         (is (= [[pk]] @statements))
         (is (= [{:v pk :pk pk}] @cursors))
@@ -175,17 +177,17 @@
   (let [u1 (UUID/fromString "11111111-1111-1111-1111-111111111111")]
     (testing "static :role folds to TRUE/FALSE before SQL generation"
       (is (= {:sql "TRUE" :params []}
-             (sql/compile-auth-pred [:or [:role :admin] [:self :id]]
-                                    {:roles #{:admin} :user-id u1}
-                                    {:table-alias :_t :col-types {:id :uuid}})))
+             (sql-authz/compile-auth-pred [:or [:role :admin] [:self :id]]
+                                          {:roles #{:admin} :user-id u1}
+                                          {:table-alias :_t :col-types {:id :uuid}})))
       (is (= {:sql "\"_t\".\"id\" = ?" :params [u1]}
-             (sql/compile-auth-pred [:or [:role :admin] [:self :id]]
-                                    {:roles #{:member} :user-id u1}
-                                    {:table-alias :_t :col-types {:id :uuid}})))
+             (sql-authz/compile-auth-pred [:or [:role :admin] [:self :id]]
+                                          {:roles #{:member} :user-id u1}
+                                          {:table-alias :_t :col-types {:id :uuid}})))
       (is (= {:sql "FALSE" :params []}
-             (sql/compile-auth-pred [:self :id]
-                                    {:roles #{:member}}
-                                    {:table-alias :_t :col-types {:id :uuid}}))))
+             (sql-authz/compile-auth-pred [:self :id]
+                                          {:roles #{:member}}
+                                          {:table-alias :_t :col-types {:id :uuid}}))))
 
     (testing "silent :mask compiles to CASE WHEN ... THEN col ELSE NULL END"
       (let [[q & params]
@@ -204,7 +206,7 @@
 
     (testing ":record-fn predicate cannot be compiled to SQL and fails closed"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"cannot be compiled to SQL"
-            (sql/compile-auth-pred [:record-fn (fn [_ctx _rec] true)] {} {:table-alias :_t}))))))
+            (sql-authz/compile-auth-pred [:record-fn (fn [_ctx _rec] true)] {} {:table-alias :_t}))))))
 
 
 (deftest cursor-pagination-test
@@ -385,18 +387,18 @@
                       :deleted_at {:column :deleted_at :ops #{:is-null} :pg-type :timestamptz}}]
     (testing "boolean false values are preserved in :ops maps (keyword and string keys)"
       (is (= [{:sql "\"_t\".\"deleted_at\" IS NOT NULL" :params []}]
-             (sql/compile-filters filters-spec {:deleted_at {:is-null false}} :_t {})))
+             (sql-filter/compile-filters filters-spec {:deleted_at {:is-null false}} :_t {})))
       (is (= [{:sql "\"_t\".\"deleted_at\" IS NOT NULL" :params []}]
-             (sql/compile-filters filters-spec {:deleted_at {"is-null" false}} :_t {})))
+             (sql-filter/compile-filters filters-spec {:deleted_at {"is-null" false}} :_t {})))
       (is (= [{:sql "\"_t\".\"deleted_at\" IS NULL" :params []}]
-             (sql/compile-filters filters-spec {:deleted_at {:is-null true}} :_t {})))
+             (sql-filter/compile-filters filters-spec {:deleted_at {:is-null true}} :_t {})))
       (is (= [{:sql "\"_t\".\"active\" = ?" :params [false]}]
-             (sql/compile-filters filters-spec {:active {:= false}} :_t {})))
-      (is (= [{:sql "\"_t\".\"active\" <> ?" :params [false]}]
-             (sql/compile-filters filters-spec {:active {:!= false}} :_t {}))))
+             (sql-filter/compile-filters filters-spec {:active {:= false}} :_t {})))
+      (is (= [{:sql "\"_t\".\"active\" IS DISTINCT FROM ?" :params [false]}]
+             (sql-filter/compile-filters filters-spec {:active {:!= false}} :_t {}))))
     (testing "empty operator map is rejected with BAD_USER_INPUT"
       (try
-        (sql/compile-filters filters-spec {:active {}} :_t {})
+        (sql-filter/compile-filters filters-spec {:active {}} :_t {})
         (is false "Expected BAD_USER_INPUT for empty operator map")
         (catch clojure.lang.ExceptionInfo e
           (is (= :invalid-filter (:grafir/error (ex-data e))))
@@ -435,23 +437,23 @@
     (testing "FB-56: rejects non-string :ilike values and trailing odd backslashes while allowing even backslashes"
       (let [fspec {:name {:column :name :op :ilike :pg-type :text}
                    :any {:columns [:name :bio] :op :ilike-any}}]
-        (is (= "BAD_USER_INPUT" (bad-code #(sql/compile-filters fspec {:name 123} :_t {}))))
-        (is (= "BAD_USER_INPUT" (bad-code #(sql/compile-filters fspec {:name "abc\\"} :_t {}))))
-        (is (= "BAD_USER_INPUT" (bad-code #(sql/compile-filters fspec {:name "abc\\\\\\"} :_t {}))))
-        (is (= "BAD_USER_INPUT" (bad-code #(sql/compile-filters fspec {:any "abc\\"} :_t {:name :text :bio :text}))))
+        (is (= "BAD_USER_INPUT" (bad-code #(sql-filter/compile-filters fspec {:name 123} :_t {}))))
+        (is (= "BAD_USER_INPUT" (bad-code #(sql-filter/compile-filters fspec {:name "abc\\"} :_t {}))))
+        (is (= "BAD_USER_INPUT" (bad-code #(sql-filter/compile-filters fspec {:name "abc\\\\\\"} :_t {}))))
+        (is (= "BAD_USER_INPUT" (bad-code #(sql-filter/compile-filters fspec {:any "abc\\"} :_t {:name :text :bio :text}))))
         (is (= [{:sql "\"_t\".\"name\" ILIKE ?" :params ["abc\\\\"]}]
-               (sql/compile-filters fspec {:name "abc\\\\"} :_t {})))))
+               (sql-filter/compile-filters fspec {:name "abc\\\\"} :_t {})))))
 
     (testing "FB-56: authorization predicates encode :arg/* operands via encode-user-value (BAD_USER_INPUT on invalid client input)"
       (let [opts {:table-alias :_t
                   :column-map {}
                   :col-types {:org_id :uuid :tags [:array :uuid]}}]
         (is (= "BAD_USER_INPUT"
-               (bad-code #(sql/compile-auth-pred [:= :org_id :arg/org] {} (assoc opts :args {:org "not-a-uuid"})))))
+               (bad-code #(sql-authz/compile-auth-pred [:= :org_id :arg/org] {} (assoc opts :args {:org "not-a-uuid"})))))
         (is (= "BAD_USER_INPUT"
-               (bad-code #(sql/compile-auth-pred [:in :org_id :arg/orgs] {} (assoc opts :args {:orgs ["not-a-uuid"]})))))
+               (bad-code #(sql-authz/compile-auth-pred [:in :org_id :arg/orgs] {} (assoc opts :args {:orgs ["not-a-uuid"]})))))
         (is (= "BAD_USER_INPUT"
-               (bad-code #(sql/compile-auth-pred [:in :arg/tag :tags] {} (assoc opts :args {:tag "not-a-uuid"})))))))))
+               (bad-code #(sql-authz/compile-auth-pred [:in :arg/tag :tags] {} (assoc opts :args {:tag "not-a-uuid"})))))))))
 
 
 (def ^:private filter-boundary-val-gen
@@ -482,7 +484,7 @@
                    ov filter-boundary-val-gen]
                   (let [check-one (fn [filter-map]
                                     (try
-                                      (let [clauses (sql/compile-filters fspec filter-map :_t col-types)]
+                                      (let [clauses (sql-filter/compile-filters fspec filter-map :_t col-types)]
                                         (and (vector? clauses)
                                              (every? (fn [{:keys [sql params]}]
                                                        (and (string? sql)
@@ -497,8 +499,8 @@
                     (and (check-one {dk dv})
                          (check-one {ok {op-kw ov}})
                          ;; Falsy scalar values false, 0, "" must never be silently dropped
-                         (= 1 (count (sql/compile-filters fspec {:active_op false} :_t col-types)))
-                         (= 1 (count (sql/compile-filters fspec {:score_op 0} :_t col-types)))
-                         (= 1 (count (sql/compile-filters fspec {:label_op ""} :_t col-types)))
-                         (= 1 (count (sql/compile-filters fspec {:label_ilike ""} :_t col-types)))
-                         (= 1 (count (sql/compile-filters fspec {:any_search ""} :_t col-types))))))))
+                         (= 1 (count (sql-filter/compile-filters fspec {:active_op false} :_t col-types)))
+                         (= 1 (count (sql-filter/compile-filters fspec {:score_op 0} :_t col-types)))
+                         (= 1 (count (sql-filter/compile-filters fspec {:label_op ""} :_t col-types)))
+                         (= 1 (count (sql-filter/compile-filters fspec {:label_ilike ""} :_t col-types)))
+                         (= 1 (count (sql-filter/compile-filters fspec {:any_search ""} :_t col-types))))))))

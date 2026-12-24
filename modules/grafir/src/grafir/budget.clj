@@ -1,6 +1,7 @@
 (ns grafir.budget
   "Static admission and measured work are separate checks. Neither executes a plan."
   (:require
+    [grafir.error :as error]
     [grafir.report :as report]))
 
 
@@ -68,9 +69,7 @@
                       plans)
         result (check :planned usage limits)]
     (when-not (:ok? result)
-      (throw (ex-info "Operation exceeds execution budget"
-                      {:grafir/error-kind :cost-limit
-                       :grafir/public? true
-                       :grafir/http-status 400
-                       :extensions {:code "BUDGET_EXCEEDED"
-                                    :violations (:violations result)}})))))
+      (throw (error/public-error :cost-limit "Operation exceeds execution budget"
+                                 {:code "BUDGET_EXCEEDED"
+                                  :extensions {:violations (:violations result)}
+                                  :data {:grafir/http-status 400}})))))

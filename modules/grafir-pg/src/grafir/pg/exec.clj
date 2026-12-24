@@ -8,6 +8,7 @@
    PSQLException details."
   (:require
     [grafir.pg.sql :as pg-sql]
+    [grafir.pg.sql.cursor :as pg-sql-cursor]
     [grafir.pg.types :as types]
     [next.jdbc :as jdbc]
     [next.jdbc.result-set :as rs])
@@ -233,8 +234,8 @@
         page (take n rows)
         edges (mapv (fn [row]
                       {:node (strip-cursor-keys row)
-                       :cursor (pg-sql/encode-cursor {:v (get row pg-sql/cursor-value-key)
-                                                      :pk (get row pk-key)})})
+                       :cursor (pg-sql-cursor/encode-cursor {:v (get row pg-sql/cursor-value-key)
+                                                             :pk (get row pk-key)})})
                     page)]
     {:edges edges
      :pageInfo {:hasNextPage (> (count rows) n)

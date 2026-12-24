@@ -3,7 +3,7 @@
   (:require
     [clojure.test :refer [deftest is testing]]
     [grafir.pg.exec :as pg-exec]
-    [grafir.pg.sql :as pg-sql]
+    [grafir.pg.sql.cursor :as pg-sql-cursor]
     [grafir.pg.types :as types])
   (:import
     (java.sql
@@ -33,14 +33,14 @@
           conn (pg-exec/build-connection rows {:page-size 2 :has-previous? true})]
       (is (= [{:id "1" :title "A"} {:id "2" :title "B"}]
              (mapv :node (:edges conn))))
-      (is (= {:v 10 :pk "1"} (pg-sql/decode-cursor (get-in conn [:pageInfo :startCursor]))))
-      (is (= {:v 20 :pk "2"} (pg-sql/decode-cursor (get-in conn [:pageInfo :endCursor]))))
+      (is (= {:v 10 :pk "1"} (pg-sql-cursor/decode-cursor (get-in conn [:pageInfo :startCursor]))))
+      (is (= {:v 20 :pk "2"} (pg-sql-cursor/decode-cursor (get-in conn [:pageInfo :endCursor]))))
       (is (true? (get-in conn [:pageInfo :hasNextPage])))
       (is (true? (get-in conn [:pageInfo :hasPreviousPage]))))
 
     (let [shared-rows [{:id "1" :_grafir_cursor_v "1"}]
           shared (pg-exec/build-connection shared-rows {:page-size 2 :shared-cursor-column? true})]
-      (is (= {:v "1" :pk "1"} (pg-sql/decode-cursor (get-in shared [:pageInfo :startCursor]))))
+      (is (= {:v "1" :pk "1"} (pg-sql-cursor/decode-cursor (get-in shared [:pageInfo :startCursor]))))
       (is (false? (get-in shared [:pageInfo :hasNextPage]))))))
 
 

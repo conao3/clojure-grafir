@@ -116,6 +116,16 @@ With grafir 0.3.1 or later, [review registered operations](docs/operation-review
 
 You can also run the [Clantic and cljsound integration example](examples/contracts/README.md) with `make check-contracts` to share one player model across runtime decoding, GraphQL schema exposure, and static type checking.
 
+## Limit untrusted documents
+
+Pass `:limits` to `execute`, `explain`, or `ring-handler` to bound a document before planning. `:max-parse-depth` (default 128) bounds nesting while parsing, and `:max-depth` (default 16) bounds selection depth. [Architecture](docs/architecture.md#validation-grafirgqlvalidate) lists every limit and default.
+
+```clojure
+(def deep (grafir/execute schema "{ users { id } }" {:limits {:max-parse-depth 1}}))
+(assert (= "GRAPHQL_VALIDATION_FAILED"
+           (get-in deep [:errors 0 :extensions :code])))
+```
+
 ## Documentation
 
 ### Guides
@@ -125,10 +135,14 @@ You can also run the [Clantic and cljsound integration example](examples/contrac
 - [Operation review and budgets](docs/operation-review.md): check registered trusted operations against a candidate schema and enforce execution budgets.
 - [Execution analysis and OpenTelemetry](docs/analyze.md): join planned steps to live calls, batch sizes, PostgreSQL statement counts, and trace spans.
 - [Schema generics and typed errors](docs/generics.md): declare connections, pages, and typed business error unions with transaction rollback.
+- [HTTP](docs/http.md): serve GraphQL from a Ring app with trusted documents, batching, and Apollo Client support.
+- [PostgreSQL](docs/postgres.md): plan table-backed queries, relations, row rules, and guarded columns offline.
 - [Local Playground](docs/playground.md): run and edit leaderboard queries in a browser with offline SQL previews.
 
 ### Reference and internals
 
+- [Errors](docs/errors.md): error codes, public errors, and setup error keywords.
+- [Changelog](CHANGELOG.md): user-visible changes in each release, including incompatible ones.
 - [Architecture](docs/architecture.md): repository layout, verified kernel boundary, schema frontends, adapter protocols, HTTP handler, and PostgreSQL compiler.
 - [Batching equivalence](docs/optimization.md): Lean 4 model of read batching and the contract a loader must satisfy.
 - [PostgreSQL batch reads](docs/postgres-optimization.md): shared cursor projections and batched connection assembly.

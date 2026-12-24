@@ -107,9 +107,13 @@
 
 
 (defn trusted-store
-  "Builds an immutable Trusted Documents store indexed by doc-id and SHA-256 hash."
-  [compiled-schema docs-map]
-  (plan/trusted-store compiled-schema docs-map))
+  "Builds an immutable Trusted Documents store indexed by doc-id, the string
+   form of each doc-id (:ns/op is \"ns/op\"), and SHA-256 hash. opts accepts
+   :limits, the pre-plan limits used to parse and validate every document."
+  ([compiled-schema docs-map]
+   (plan/trusted-store compiled-schema docs-map))
+  ([compiled-schema docs-map opts]
+   (plan/trusted-store compiled-schema docs-map opts)))
 
 
 (defn review-operations

@@ -3,7 +3,20 @@
     [clojure.edn :as edn]
     [clojure.string :as str]
     [clojure.tools.build.api :as b]
-    [deps-deploy.deps-deploy :as dd]))
+    [deps-deploy.deps-deploy :as dd])
+  (:import
+    (java.net
+      URI)
+    (java.net.http
+      HttpClient
+      HttpRequest
+      HttpRequest$BodyPublishers
+      HttpResponse$BodyHandlers)
+    (java.time
+      Duration)))
+
+
+(set! *warn-on-reflection* true)
 
 
 (def ^:private root-deps-file "deps.edn")
@@ -83,13 +96,45 @@
     (mapv #(build-artifact-jar! project %) (:artifacts project))))
 
 
-(defn deploy
-  "Build and deploy both artifacts to Clojars (grafir first, then grafir-pg)."
+(defn- published?
+  "Whether Clojars already serves version of lib. Any answer other than found or
+   not found throws, so an outage never counts as unpublished."
+  [lib version]
+  (let [url (format "https://repo.clojars.org/%s/%s/%s/%s-%s.pom"
+                    (str/replace (namespace lib) "." "/") (name lib) version (name lib) version)
+        request (-> (HttpRequest/newBuilder (URI/create url))
+                    (.timeout (Duration/ofSeconds 30))
+                    (.method "HEAD" (HttpRequest$BodyPublishers/noBody))
+                    (.build))
+        response (.send (HttpClient/newHttpClient) request (HttpResponse$BodyHandlers/discarding))
+        status (.statusCode response)]
+    (case status
+      200 true
+      404 false
+      (throw (ex-info (str "Unexpected Clojars status " status " for " url)
+                      {:url url :status status})))))
+
+
+(defn unpublished
+  "Print and return the libs whose current version is not on Clojars."
   [_]
-  (doseq [{:keys [jar-file pom-file]} (jar nil)]
-    (dd/deploy {:installer :remote
-                :artifact jar-file
-                :pom-file pom-file})))
+  (let [{:keys [version artifacts]} (read-project)
+        libs (into [] (comp (map :lib) (remove #(published? % version))) artifacts)]
+    (println (str version ":") (if (seq libs) (str/join " " libs) "all published"))
+    libs))
+
+
+(defn deploy
+  "Build both artifacts and deploy to Clojars (grafir first, then grafir-pg)
+   those whose version is not published yet, so a failed release can run again."
+  [_]
+  (let [version (:version (read-project))]
+    (doseq [{:keys [lib jar-file pom-file]} (jar nil)]
+      (if (published? lib version)
+        (println "Already published:" (str lib) version)
+        (dd/deploy {:installer :remote
+                    :artifact jar-file
+                    :pom-file pom-file})))))
 
 
 (def ^:private version-sites

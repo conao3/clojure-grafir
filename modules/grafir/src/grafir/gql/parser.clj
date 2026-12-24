@@ -37,16 +37,22 @@
     "DIRECTIVE_DEFINITION"})
 
 
-(def ^:private max-parse-depth
-  128)
+(def default-opts
+  "Default parser limits."
+  {:max-parse-depth 128})
 
 
 (defn- make-state
-  [tokens]
-  {:tokens tokens
-   :pos (volatile! 0)
-   :depth (volatile! 0)
-   :max-depth max-parse-depth})
+  [tokens opts]
+  (let [max-depth (get opts :max-parse-depth (:max-parse-depth default-opts))]
+    (when-not (pos-int? max-depth)
+      (throw (ex-info (str "Invalid :max-parse-depth limit: " (pr-str max-depth))
+                      {:grafir/error-kind :invalid-option
+                       :limit :max-parse-depth})))
+    {:tokens tokens
+     :pos (volatile! 0)
+     :depth (volatile! 0)
+     :max-depth max-depth}))
 
 
 (defn- enter-depth!
@@ -957,7 +963,7 @@
 (defn- parse-doc-internal
   [source opts allow-executable?]
   (let [tokens (lexer/tokenize source opts)
-        state (make-state tokens)
+        state (make-state tokens opts)
         first-tok (peek-tok state)]
     (when (= (:kind first-tok) :eof)
       (throw (syntax-error "GraphQL document cannot be empty" (:loc first-tok))))
@@ -976,7 +982,11 @@
 
 (defn parse-document
   "Parses a GraphQL September 2026 Document (executable and/or type system
-   definitions) into a deterministic EDN AST."
+   definitions) into a deterministic EDN AST.
+
+   opts are the pre-plan limits: :max-doc-bytes and :max-tokens (see
+   grafir.gql.lexer/tokenize) and :max-parse-depth (default 128), the
+   maximum nesting depth of selection sets, values, and types."
   ([source]
    (parse-document source nil))
   ([source opts]
@@ -998,7 +1008,7 @@
    (parse-value source nil))
   ([source opts]
    (let [tokens (lexer/tokenize source opts)
-         state (make-state tokens)
+         state (make-state tokens opts)
          val-node (parse-value-node state (boolean (:const? opts)))
          trailing (peek-tok state)]
      (when (not= (:kind trailing) :eof)
@@ -1012,7 +1022,7 @@
    (parse-type source nil))
   ([source opts]
    (let [tokens (lexer/tokenize source opts)
-         state (make-state tokens)
+         state (make-state tokens opts)
          type-node (parse-type-ref state)
          trailing (peek-tok state)]
      (when (not= (:kind trailing) :eof)

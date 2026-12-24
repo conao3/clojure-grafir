@@ -772,6 +772,24 @@
 ;; Public API
 ;; ---------------------------------------------------------------------------
 
+(defn- default-resolve-mutations
+  "Binds every root Mutation field without a :resolve function to a resolver
+   that returns nil, the explicit default resolution of :default-resolve?."
+  [schema-def]
+  (let [mutation-type (or (:mutation-type schema-def) :Mutation)]
+    (if (map? (get-in schema-def [:types mutation-type :fields]))
+      (update-in schema-def [:types mutation-type :fields]
+                 (fn [fields]
+                   ;; Updating in place keeps the declared field order.
+                   (reduce-kv (fn [acc fk fdef]
+                                (if (fn? (:resolve fdef))
+                                  acc
+                                  (assoc-in acc [fk :resolve] (constantly nil))))
+                              fields
+                              fields)))
+      schema-def)))
+
+
 (defn sdl->schema-def
   "Parses GraphQL September 2026 SDL text (including type system extensions)
    and merges optional Clojure `bindings` into an EDN schema definition map
@@ -794,7 +812,8 @@
                     (some? (:query-type smeta)) (assoc :query-type (:query-type smeta))
                     (some? (:mutation-type smeta)) (assoc :mutation-type (:mutation-type smeta))
                     (seq (:schema-directives smeta)) (assoc :schema-directives (:schema-directives smeta)))]
-     (apply-bindings base-def bindings))))
+     (cond-> (apply-bindings base-def bindings)
+       (true? (:default-resolve? bindings)) default-resolve-mutations))))
 
 
 (defn compile-sdl
@@ -803,7 +822,9 @@
 
    Rejects unbound executable fields on Query/Mutation root types unless each
    root field has a `:resolve`, `:batch-resolve`, or `:adapter` binding, or
-   `{:default-resolve? true}` is supplied in `bindings`."
+   `{:default-resolve? true}` is supplied in `bindings`. A root Mutation field
+   always needs a `:resolve` function; `:default-resolve? true` binds the
+   missing ones to a resolver that returns nil."
   ([sdl-source]
    (compile-sdl sdl-source nil))
   ([sdl-source bindings]

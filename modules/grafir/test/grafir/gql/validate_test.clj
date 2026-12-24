@@ -58,7 +58,8 @@
                                        :args {:q {:type :String}}}}}
              :Mutation {:fields {:renameUser {:type :User
                                               :args {:id {:type [:non-null :ID]}
-                                                     :name {:type [:non-null :String]}}}}}}}))
+                                                     :name {:type [:non-null :String]}}
+                                              :resolve (constantly nil)}}}}}))
 
 
 (defn- validate-str

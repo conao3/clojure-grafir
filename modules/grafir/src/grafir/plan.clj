@@ -9,6 +9,8 @@
     [grafir.adapter :as adapter]
     [grafir.auth :as auth]
     [grafir.budget :as budget]
+    [grafir.deadline :as deadline]
+    [grafir.error :as error]
     [grafir.gql.coerce :as coerce]
     [grafir.gql.parser :as parser]
     [grafir.gql.validate :as validate]
@@ -167,20 +169,6 @@
           false))))
 
 
-(defn- check-deadline!
-  [deadline-ns]
-  (when (Thread/interrupted)
-    (throw (ex-info "Execution cancelled"
-                    {:grafir/error-kind :cancelled
-                     :grafir/public? true
-                     :extensions {:code "CANCELLED"}})))
-  (when (and deadline-ns (pos? (unchecked-subtract (System/nanoTime) (long deadline-ns))))
-    (throw (ex-info "Execution timed out"
-                    {:grafir/error-kind :timeout
-                     :grafir/public? true
-                     :extensions {:code "TIMEOUT"}}))))
-
-
 (defn- type-conditions-overlap?
   "Returns true if at least one concrete object type in all-types matches
    parent-type-kw and every condition in conds."
@@ -206,12 +194,12 @@
          seen-frags (volatile! #{})]
      (letfn [(walk
                [acc ss type-conds visited]
-               (check-deadline! deadline-ns)
+               (deadline/check! deadline-ns)
                (if-not ss
                  acc
                  (reduce
                    (fn [acc sel]
-                     (check-deadline! deadline-ns)
+                     (deadline/check! deadline-ns)
                      (if-not (should-include-node? compiled-schema sel coerced-vars)
                        acc
                        (case (:kind sel)
@@ -243,6 +231,7 @@
                                             :type-conditions conds
                                             :field-def fdef
                                             :locations (if-let [loc (:loc sel)] [loc] [])
+                                            :arguments (:arguments sel)
                                             :args (coerce-field-args compiled-schema fdef (:arguments sel) coerced-vars)
                                             :selection-sets (if (:selection-set sel)
                                                               [(:selection-set sel)]
@@ -375,6 +364,91 @@
 
 
 ;; ---------------------------------------------------------------------------
+;; Abstract Selections
+;; ---------------------------------------------------------------------------
+
+(defn- possible-concrete-types
+  "Returns, in name order, the object types that can occur at a selection of
+   the type parent-type-kw under the fragment type conditions conds."
+  [all-types parent-type-kw conds]
+  (->> all-types
+       (keep (fn [[tk tdef]]
+               (when (and (= :object (:kind tdef))
+                          (type-matches-condition? all-types tk parent-type-kw)
+                          (every? #(type-matches-condition? all-types tk %) conds))
+                 tk)))
+       (sort-by str)
+       vec))
+
+
+(def ^:private documentation-field-keys
+  [:description :deprecated? :deprecation-reason :directives])
+
+
+(defn- plan-equivalent-field?
+  "Returns true if two field definitions plan and execute identically:
+   everything except documentation matches, including :auth, :on-deny,
+   :requires, :adapter, resolvers, arguments, and the declared type."
+  [a b]
+  (= (apply dissoc a documentation-field-keys)
+     (apply dissoc b documentation-field-keys)))
+
+
+(defn- specialize-selections
+  "Rewrites selections whose field was looked up on an interface or union so
+   each one plans against the object types that can occur there.
+
+   A selection whose field definition is plan-equivalent on every possible
+   object type stays as is. Otherwise it becomes one selection per object
+   type, conditioned on that type and carrying that type's own field
+   definition (:auth, :on-deny, :requires, :adapter, resolvers, arguments,
+   and type), so the plan emits each object type's step and authorization
+   decision. Selections of one response key that land on the same object type
+   merge."
+  [pstate parent-type-kw merged-sels]
+  (let [{:keys [schema all-types coerced-vars]} pstate
+        parent-concrete? (= :object (:kind (get all-types parent-type-kw)))
+        specialize
+        (fn [sel]
+          (let [abstract-fdef (:field-def sel)]
+            (if (or (:meta-field? abstract-fdef)
+                    (= :object (:kind (get all-types (:parent-type sel)))))
+              [sel]
+              (let [candidates (into []
+                                     (keep (fn [tk]
+                                             (when-let [fdef (get-in all-types [tk :fields (:field-name sel)])]
+                                               [tk fdef])))
+                                     (possible-concrete-types all-types parent-type-kw
+                                                              (:type-conditions sel)))]
+                (if (every? #(plan-equivalent-field? abstract-fdef (second %)) candidates)
+                  [sel]
+                  (mapv (fn [[tk fdef]]
+                          (cond-> (assoc sel
+                                         :parent-type tk
+                                         :field-def fdef
+                                         :args (coerce-field-args schema fdef (:arguments sel) coerced-vars))
+                            (not parent-concrete?)
+                            (assoc :type-condition tk
+                                   :type-conditions [tk])))
+                        candidates))))))
+        {:keys [items]}
+        (reduce
+          (fn [acc sel]
+            (let [mkey (when (and (not parent-concrete?)
+                                  (= :object (:kind (get all-types (:parent-type sel)))))
+                         [(:response-key sel) (:parent-type sel)])]
+              (if-let [idx (when mkey (get (:index acc) mkey))]
+                (-> acc
+                    (update-in [:items idx :selection-sets] into (:selection-sets sel))
+                    (update-in [:items idx :locations] into (:locations sel)))
+                (cond-> (update acc :items conj sel)
+                  mkey (assoc-in [:index mkey] (count (:items acc)))))))
+          {:items [] :index {}}
+          (mapcat specialize merged-sels))]
+    items))
+
+
+;; ---------------------------------------------------------------------------
 ;; Recursive Planner
 ;; ---------------------------------------------------------------------------
 
@@ -434,7 +508,7 @@
    {:shape-fields [...] :cost-children [...] :max-depth n :required-parent-keys #{...}}"
   [pstate parent-type-kw merged-sels level parent-step-id path-prefix]
   (let [{:keys [schema all-types fragments ctx steps auth-predicates root-denied? next-step-id]} pstate
-        parent-type-def (get all-types parent-type-kw)
+        merged-sels (specialize-selections pstate parent-type-kw merged-sels)
         mutation-root? (and (zero? (long level))
                             (= :mutation (:op-type pstate)))
         results (volatile! [])
@@ -443,20 +517,25 @@
         req-parent-keys (volatile! #{})
         ;; Collect explicit + required fields on this object
         explicit-field-names (into #{} (map :field-name) merged-sels)
-        extra-requires (volatile! #{})]
+        extra-requires (volatile! {})]
 
-    ;; Collect :requires from all selected fields on this parent
-    (doseq [{:keys [field-def]} merged-sels]
+    ;; Collect :requires from all selected fields, keyed by the type that
+    ;; declares the selected field (an object type for specialized selections).
+    (doseq [{:keys [field-def parent-type type-condition type-conditions]} merged-sels]
       (doseq [rk (:requires field-def)]
-        (when-not (contains? explicit-field-names rk)
-          (vswap! extra-requires conj rk))))
+        (when-not (or (contains? explicit-field-names rk)
+                      (contains? @extra-requires [parent-type rk]))
+          (vswap! extra-requires assoc [parent-type rk]
+                  {:type-condition type-condition
+                   :type-conditions type-conditions}))))
 
     (doseq [{:keys [response-key response-name field-name parent-type type-condition type-conditions field-def args selection-sets locations]} merged-sels]
-      (check-deadline! (:deadline-ns pstate))
+      (deadline/check! (:deadline-ns pstate))
       (let [field-path (conj path-prefix response-name)
             field-type (:type field-def)
             named-type (schema/unwrap-type field-type)
             target-type-def (get all-types named-type)
+            parent-type-def (get all-types parent-type)
             non-null? (schema/non-null-type? field-type)
             list? (schema/list-type? field-type)
             {:keys [decision rule on-deny]} (eval-field-static-auth schema field-def ctx args)
@@ -677,18 +756,21 @@
             (vswap! cost-children conj cost-node)))))
 
     ;; Append internal :requires fields for dynamic auth predicates
-    (doseq [rk (sort @extra-requires)]
-      (when-let [rfdef (get-in parent-type-def [:fields rk])]
-        (vswap! results conj {:response-key rk
-                              :response-name (name rk)
-                              :field-name rk
-                              :parent-type parent-type-kw
-                              :type (:type rfdef)
-                              :non-null? (schema/non-null-type? (:type rfdef))
-                              :list? (schema/list-type? (:type rfdef))
-                              :internal? true
-                              :static-auth :allow
-                              :args {}})
+    (doseq [[[req-type rk] {:keys [type-condition type-conditions]}]
+            (sort-by (fn [[[t k]]] [(str k) (str t)]) @extra-requires)]
+      (when-let [rfdef (get-in all-types [req-type :fields rk])]
+        (vswap! results conj (cond-> {:response-key rk
+                                      :response-name (name rk)
+                                      :field-name rk
+                                      :parent-type req-type
+                                      :type (:type rfdef)
+                                      :non-null? (schema/non-null-type? (:type rfdef))
+                                      :list? (schema/list-type? (:type rfdef))
+                                      :internal? true
+                                      :static-auth :allow
+                                      :args {}}
+                               (some? type-condition) (assoc :type-condition type-condition)
+                               (seq type-conditions) (assoc :type-conditions type-conditions)))
         (vswap! cost-children conj {:self-cost 1 :max-factor 1 :children []})))
 
     {:shape-fields @results
@@ -705,14 +787,12 @@
   "Enforces the same execution budget for fresh and precompiled plans."
   [bound max-cost]
   (when (and (some? max-cost) (> bound max-cost))
-    (throw (ex-info (str "Query cost " bound " exceeds maximum allowed cost of " max-cost)
-                    {:grafir/error-kind :cost-limit
-                     :grafir/public? true
-                     :cost-bound bound
-                     :max-cost max-cost
-                     :extensions {:code "COST_LIMIT_EXCEEDED"
-                                  :costBound bound
-                                  :maxCost max-cost}}))))
+    (throw (error/public-error :cost-limit (str "Query cost " bound " exceeds maximum allowed cost of " max-cost)
+                               {:code "COST_LIMIT_EXCEEDED"
+                                :extensions {:costBound bound
+                                             :maxCost max-cost}
+                                :data {:cost-bound bound
+                                       :max-cost max-cost}}))))
 
 
 (defn explain
@@ -723,7 +803,8 @@
    - :variables      raw variables map
    - :operation-name string operation name
    - :ctx            execution context map for static auth partial evaluation
-   - :limits         DoS limits map {:max-doc-bytes :max-tokens :max-depth :max-aliases :max-errors}
+   - :limits         DoS limits map {:max-doc-bytes :max-tokens :max-parse-depth
+                     :max-depth :max-aliases :max-errors}
    - :max-cost       optional maximum allowed static cost bound
    - :budget         limits for :response-nodes, :depth and :step-calls"
   ([compiled-schema query-or-ast]
@@ -733,7 +814,7 @@
          eff-deadline (or deadline-ns
                           (when (some? timeout-ms)
                             (+ (System/nanoTime) (* (long timeout-ms) 1000000))))
-         _ (check-deadline! eff-deadline)
+         _ (deadline/check! eff-deadline)
          trusted? (and (map? query-or-ast) (contains? query-or-ast :trusted/id))
          ;; A trusted-store entry carries its pre-parsed AST plus the operation
          ;; list and fragment index computed once at registration.
@@ -752,11 +833,8 @@
                               eff-deadline (assoc :deadline-ns eff-deadline))
                    val-errors (validate/validate-document compiled-schema doc val-opts)]
                (when (seq val-errors)
-                 (throw (ex-info "GraphQL document validation failed"
-                                 {:grafir/error-kind :validation
-                                  :grafir/public? true
-                                  :errors val-errors})))))
-         _ (check-deadline! eff-deadline)
+                 (throw (error/validation-error val-errors)))))
+         _ (deadline/check! eff-deadline)
          op (select-operation doc operation-name)
          op-type (:operation op)
          root-type-kw (case op-type
@@ -834,10 +912,39 @@
 ;; Trusted Documents Store (REQ-61p79)
 ;; ---------------------------------------------------------------------------
 
+(defn- trusted-id-string
+  "Returns the string form of a registered document ID. A keyword keeps its
+   namespace: :ns/op registers as \"ns/op\"."
+  [doc-id]
+  (if (keyword? doc-id)
+    (subs (str doc-id) 1)
+    (str doc-id)))
+
+
+(defn- register-trusted-key
+  [entries k entry]
+  (if-let [existing (get entries k)]
+    (if (= (:source existing) (:source entry))
+      entries
+      (throw (ex-info (str "Duplicate trusted document ID " (pr-str k))
+                      {:grafir/error :duplicate-trusted-document-id
+                       :document-id k
+                       :document-ids [(:trusted/id existing) (:trusted/id entry)]})))
+    (assoc entries k entry)))
+
+
 (defn trusted-store
   "Creates an immutable Trusted Documents store for compiled-schema from a map
    of {doc-id query-string}. Pre-parses, validates, and indexes every document
-   by both its registered doc-id and its SHA-256 hex digest.
+   by its registered doc-id, the string form of that ID (a keyword keeps its
+   namespace, so :ns/op is also \"ns/op\"), and its SHA-256 hex digest.
+
+   Two documents with different sources that resolve to the same key fail
+   with {:grafir/error :duplicate-trusted-document-id}.
+
+   opts:
+   - :limits  pre-plan limits used to parse and validate every document
+              (see grafir.plan/explain)
 
    Each entry caches only request-independent structure: the parsed AST, its
    operation list, and its fragment index. explain and execute reuse them
@@ -845,34 +952,37 @@
    request, so no principal-specific decision or value is cached.
 
    Throws ex-info if any registered document has syntax or validation errors."
-  [compiled-schema docs-map]
-  (let [entries (reduce-kv
-                  (fn [acc doc-id query-str]
-                    (let [ast (parser/parse-document query-str)
-                          errs (validate/validate-document compiled-schema ast)]
-                      (when (seq errs)
-                        (throw (ex-info (str "Invalid trusted document " (pr-str doc-id))
-                                        {:grafir/error-kind :validation
-                                         :document-id doc-id
-                                         :errors errs})))
-                      (let [digest (sha256-hex query-str)
-                            id-str (if (keyword? doc-id) (name doc-id) (str doc-id))
-                            entry {:trusted/id id-str
-                                   :trusted/hash digest
-                                   :source query-str
-                                   :ast ast
-                                   :trusted/operations (document-operations ast)
-                                   :trusted/fragments (document-fragments ast)}]
-                        (cond-> (assoc acc
-                                       doc-id entry
-                                       id-str entry
-                                       digest entry)
-                          (keyword? doc-id) (assoc (name doc-id) entry)))))
-                  {}
-                  docs-map)]
-    {:trusted/store? true
-     :schema compiled-schema
-     :entries entries}))
+  ([compiled-schema docs-map]
+   (trusted-store compiled-schema docs-map nil))
+  ([compiled-schema docs-map opts]
+   (let [limits (:limits opts)
+         entries (reduce
+                   (fn [acc [doc-id query-str]]
+                     (let [ast (parser/parse-document query-str limits)
+                           errs (validate/validate-document compiled-schema ast (or limits {}))]
+                       (when (seq errs)
+                         (throw (ex-info (str "Invalid trusted document " (pr-str doc-id))
+                                         {:grafir/error-kind :validation
+                                          :document-id doc-id
+                                          :errors errs})))
+                       (let [digest (sha256-hex query-str)
+                             id-str (trusted-id-string doc-id)
+                             entry {:trusted/id id-str
+                                    :trusted/hash digest
+                                    :source query-str
+                                    :ast ast
+                                    :trusted/operations (document-operations ast)
+                                    :trusted/fragments (document-fragments ast)}]
+                         (-> acc
+                             (register-trusted-key doc-id entry)
+                             (register-trusted-key id-str entry)
+                             (register-trusted-key digest entry)))))
+                   {}
+                   (sort-by (comp trusted-id-string key) docs-map))]
+     (cond-> {:trusted/store? true
+              :schema compiled-schema
+              :entries entries}
+       (some? limits) (assoc :limits limits)))))
 
 
 (defn find-trusted
@@ -887,8 +997,5 @@
   [store id-or-hash]
   (if-let [entry (get-in store [:entries id-or-hash])]
     entry
-    (throw (ex-info (str "Untrusted GraphQL document: " (pr-str id-or-hash))
-                    {:grafir/error-kind :untrusted-document
-                     :grafir/public? true
-                     :document-id id-or-hash
-                     :extensions {:code "UNTRUSTED_DOCUMENT"}}))))
+    (throw (error/public-error :untrusted-document (str "Untrusted GraphQL document: " (pr-str id-or-hash))
+                               {:data {:document-id id-or-hash}}))))

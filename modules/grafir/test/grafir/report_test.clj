@@ -144,7 +144,7 @@
            (:cost-bound diff)))
     (is (= {:before 2 :after 3 :delta 1} (:depth diff)))
     (is (= {:checks {:added [{:path ["people" "email"] :type :User :field :email
-                              :on-deny :mask :static :dynamic}]}}
+                              :on-deny :mask :static :deny}]}}
            (:authorization diff)))
     (is (= #{["people" :* "email"] ["people" :* "posts"] ["people" :* "posts" :* "name"]}
            (into #{} (map :path) (get-in diff [:fields :added]))))

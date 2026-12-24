@@ -1,27 +1,55 @@
 # Measuring grafir execution
 
-## Development checkout compared with 0.3.0
+These benchmarks measure in-memory GraphQL execution without database calls, network I/O, JSON encoding, or HTTP handling. One experiment compares grafir with Lacinia, and the other compares two grafir revisions. Every speed ratio divides the reference's median latency by grafir's. **Higher is better** for grafir, and `1.00` denotes parity.
 
-On a Claude Code on the web VM, the batched 100-row query took **2.86 ms at p50** on [5a6823b](https://github.com/conao3/clojure-grafir/tree/5a6823b357d9f28e6d77949a9c8ed7e5a35f28ab), down from **3.04 ms** on [0.3.0](https://github.com/conao3/clojure-grafir/tree/004097f8c51371cfbb0b156e4802bd42575a4404). Both preplanned and end-to-end 100-row p50 latency dropped across all three pairs, whereas one-row end-to-end p50 rose in two pairs. On a separate per-player resolver workload, Lacinia stayed faster at 100 rows.
+## Revision 5a6823b measurements
 
-Each cell lists the reference followed by grafir `5a6823b` in microseconds, taking the median of three JVM launches per percentile. Negative deltas indicate lower latency. The [36 observations](performance-5a6823b.csv) include individual launch numbers for each comparison.
+Revision [5a6823b](https://github.com/conao3/clojure-grafir/tree/5a6823b357d9f28e6d77949a9c8ed7e5a35f28ab) runs a batched 100-row query in **2.86 ms at p50**, compared with **3.04 ms** for [0.3.0](https://github.com/conao3/clojure-grafir/tree/004097f8c51371cfbb0b156e4802bd42575a4404). Lacinia 1.3.0 is faster on 100 rows when each player has its own resolver call.
 
-| Reference | Path | Rows | p50 (µs) | p95 (µs) | p99 (µs) | p50 change |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Lacinia 1.3.0 | query | 1 | 702.1 → 625.8 | 1,103.7 → 885.7 | 3,041.8 → 1,411.5 | -10.9% |
-| Lacinia 1.3.0 | query | 100 | 1,624.4 → 2,899.4 | 2,115.2 → 3,572.6 | 3,784.2 → 5,121.6 | +78.5% |
-| 0.3.0 | preplanned | 1 | 291.9 → 143.4 | 468.4 → 373.5 | 628.2 → 519.0 | -50.9% |
-| 0.3.0 | preplanned | 100 | 3,389.8 → 2,568.8 | 5,144.9 → 3,193.7 | 6,277.0 → 5,173.0 | -24.2% |
-| 0.3.0 | end-to-end | 1 | 424.5 → 431.5 | 675.5 → 667.6 | 926.3 → 820.6 | +1.6% |
-| 0.3.0 | end-to-end | 100 | 3,039.3 → 2,857.4 | 5,625.0 → 3,537.7 | 6,687.3 → 4,903.5 | -6.0% |
+Each bar block represents about `0.10`. The [36 observations](performance-5a6823b.csv) record p50, p95, and p99 for each case and launch.
 
-Keep the two experiments separate: the engine comparison runs a rank resolver per player, while the grafir revision comparison runs one batch loader. Run-to-run variance remains visible on a single cloud VM with three launches. The first `0.3.0` JVM measured 4,746.5 µs for 100 rows end-to-end at p50, compared with 3,039.3 µs and 2,993.5 µs in later runs. In the first preplanned pair, the newer revision's 100-row p99 rose from 6,277.0 µs to 7,840.0 µs.
+### grafir and Lacinia on the same query
 
-The `5a6823b` optimization targets the [conversion into and out of the generated shaper](architecture.md#shaper-conversion-on-the-jvm). In an exploratory JFR profile of the older per-player workload (100 rows, Clojure 1.12.4, Temurin 25, 1,000 warm-ups, 4,500 measured calls), `kernel/shape-result` appeared in 70.9% of 1,307 execution samples, with about 31% of samples inside the generic conversion around the Lean function. JFR profiles point toward hotspots, though they do not isolate causal deltas between revisions.
+Both engines call one rank resolver per player.
 
-To reproduce this comparison, run the [commands below](#reproduce) from `5a6823b` with `004097f8c51371cfbb0b156e4802bd42575a4404` as the baseline. Both benchmark drivers match byte-for-byte across the two commits. Placing the baseline source directory ahead of the checkout on the classpath leaves the two newer review and budget namespaces later on the classpath and unused by `0.3.0`; the VM loads `grafir/core.clj` from the target directory on each path.
+| Rows | p50 speed | p95 speed | p99 speed | p50 speed vs Lacinia |
+|---:|---:|---:|---:|:---|
+| 1 | 1.12 | 1.25 | 2.16 | `███████████` |
+| 100 | 0.56 | 0.59 | 0.74 | `██████` |
 
-All nine JVMs ran one after another on 2026-12-12 from 19:42:35 to 19:45:11 UTC on Linux x86_64 (four logical CPUs, Intel Xeon 2.10 GHz, 15 GiB RAM, no swap, no cgroup CPU or memory cap; one-minute load moved from 0.12 to 1.68). Each driver used Clojure 1.12.8, CLI 1.12.8.1686, Temurin 25.0.5.1+2, a fixed 512 MiB heap, and preloaded dependencies.
+### Revision 5a6823b and 0.3.0 with batched reads
+
+Both revisions call one batch loader for all players.
+
+| Path | Rows | p50 speed | p95 speed | p99 speed | p50 speed vs 0.3.0 |
+|---|---:|---:|---:|---:|:---|
+| Preplanned | 1 | 2.04 | 1.25 | 1.21 | `████████████████████` |
+| Preplanned | 100 | 1.32 | 1.61 | 1.21 | `█████████████` |
+| End-to-end | 1 | 0.98 | 1.01 | 1.13 | `██████████` |
+| End-to-end | 100 | 1.06 | 1.59 | 1.36 | `███████████` |
+
+### Latencies
+
+Each cell is the median of three JVM launches in microseconds, with the reference first and `5a6823b` second.
+
+| Reference | Path | Rows | p50 (µs) | p95 (µs) | p99 (µs) |
+|---|---|---:|---:|---:|---:|
+| Lacinia 1.3.0 | query | 1 | 702.1 → 625.8 | 1,103.7 → 885.7 | 3,041.8 → 1,411.5 |
+| Lacinia 1.3.0 | query | 100 | 1,624.4 → 2,899.4 | 2,115.2 → 3,572.6 | 3,784.2 → 5,121.6 |
+| 0.3.0 | preplanned | 1 | 291.9 → 143.4 | 468.4 → 373.5 | 628.2 → 519.0 |
+| 0.3.0 | preplanned | 100 | 3,389.8 → 2,568.8 | 5,144.9 → 3,193.7 | 6,277.0 → 5,173.0 |
+| 0.3.0 | end-to-end | 1 | 424.5 → 431.5 | 675.5 → 667.6 | 926.3 → 820.6 |
+| 0.3.0 | end-to-end | 100 | 3,039.3 → 2,857.4 | 5,625.0 → 3,537.7 | 6,687.3 → 4,903.5 |
+
+Launches vary: the three 0.3.0 launches measured 4,746.5, 3,039.3, and 2,993.5 µs at p50 for 100 rows end-to-end.
+
+The revision specializes the [conversion into and out of the generated shaper](architecture.md#shaper-conversion-on-the-jvm). In a JFR profile of the per-player workload with 100 rows on the preceding code, `kernel/shape-result` appeared in 70.9% of 1,307 execution samples.
+
+### Environment
+
+- **Host:** Claude Code on the web Linux x86-64 VM on 2026-12-12 UTC (four logical CPUs, Intel Xeon 2.10 GHz, 15 GiB RAM, no swap). The one-minute load moved from 0.12 to 1.68 during the runs.
+- **Runtime:** Clojure 1.12.8, CLI 1.12.8.1686, Temurin 25.0.5.1+2, fixed 512 MiB heap, dependencies preloaded, nine JVMs executed one after another.
+- **Reproduction:** run the [commands below](#reproduce) from `5a6823b` with `004097f8c51371cfbb0b156e4802bd42575a4404` as the baseline.
 
 ## Release 0.3.0 measurements
 
@@ -32,8 +60,6 @@ On a Claude Code on the web VM, grafir 0.3.0 posted shorter median latency than 
 The [comparison driver](../bench/compare.clj) compiles each schema once, feeds both engines the same GraphQL text, in-memory rows, map-backed fields, and per-parent rank resolver, and alternates which engine runs first in each pair. Each measurement covers parsing, validation, planning (for grafir), resolution, and response shaping.
 
 The median p50 across three launches was **579.0 µs for grafir and 616.8 µs for Lacinia** at one row, and **3,514.5 µs for grafir and 1,385.4 µs for Lacinia** at 100 rows. These numbers isolate in-memory execution overhead without database calls, network I/O, JSON encoding, or HTTP handling.
-
-Each speed ratio divides Lacinia's median latency at that percentile by grafir 0.3.0's. **Higher is better** for grafir, `1.00` denotes parity, and each bar block represents about `0.10`.
 
 | Rows | p50 speed | p95 speed | p99 speed | p50 speed vs Lacinia |
 |---:|---:|---:|---:|:---|

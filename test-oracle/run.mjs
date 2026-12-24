@@ -518,6 +518,17 @@ const testCases = [
     query: '{ boxDefault: __type(name: "BrokenBox") { fields { name args { name } } } boxAll: __type(name: "BrokenBox") { fields(includeDeprecated: true) { name isDeprecated deprecationReason args(includeDeprecated: true) { name isDeprecated deprecationReason } } } roleDefault: __type(name: "Role") { enumValues { name } } roleAll: __type(name: "Role") { enumValues(includeDeprecated: true) { name isDeprecated deprecationReason } } filterDefault: __type(name: "UserFilter") { inputFields { name } } filterAll: __type(name: "UserFilter") { inputFields(includeDeprecated: true) { name isDeprecated deprecationReason } } }',
   },
   {
+    id: 'introspection-include-deprecated-arg-type',
+    kind: 'valid',
+    unordered: true,
+    query: '{ type: __type(name: "__Type") { fields { name args { name defaultValue type { kind name ofType { kind name } } } } } field: __type(name: "__Field") { fields { name args { name defaultValue type { kind name ofType { kind name } } } } } }',
+  },
+  {
+    id: 'introspection-include-deprecated-null-literal',
+    kind: 'invalid',
+    query: '{ __type(name: "User") { fields(includeDeprecated: null) { name } } }',
+  },
+  {
     id: 'introspection-nested-type-fields',
     kind: 'valid',
     query: '{ __schema { queryType { name fields { name } } mutationType { name fields { name type { kind name fields { name } ofType { kind name fields { name } } } } } } __type(name: "User") { interfaces { name fields { name } } } }',
@@ -658,6 +669,35 @@ const testCases = [
     query: '{ echoInt(n: 2147483648) }',
   },
   {
+    id: 'valid-int-variable-with-empty-fraction',
+    kind: 'valid',
+    query: 'query($n: Int!) { echoInt(n: $n) }',
+    rawVariables: { n: '1.0' },
+  },
+  {
+    id: 'valid-int-variable-with-exponent',
+    kind: 'valid',
+    query: 'query($n: Int!) { echoInt(n: $n) }',
+    rawVariables: { n: '-2.5e1' },
+  },
+  {
+    id: 'valid-id-variable-with-empty-fraction',
+    kind: 'valid',
+    query: 'query($id: ID!) { node(id: $id) { id } }',
+    rawVariables: { id: '4.0' },
+  },
+  {
+    id: 'invalid-int-variable-with-fraction',
+    kind: 'invalid',
+    query: 'query($n: Int!) { echoInt(n: $n) }',
+    rawVariables: { n: '1.5' },
+  },
+  {
+    id: 'invalid-int-literal-with-empty-fraction',
+    kind: 'invalid',
+    query: '{ echoInt(n: 1.0) }',
+  },
+  {
     id: 'invalid-int32-out-of-range-variable',
     kind: 'invalid',
     query: 'query($n: Int!) { echoInt(n: $n) }',
@@ -764,6 +804,17 @@ function canonicalize(value) {
 
 function deepEqual(a, b) {
   return JSON.stringify(canonicalize(a)) === JSON.stringify(canonicalize(b));
+}
+
+// Introspection may list fields in any order.
+function sortByName(value) {
+  if (Array.isArray(value)) {
+    return value.map(sortByName).sort((a, b) => String(a?.name).localeCompare(String(b?.name)));
+  }
+  if (value !== null && typeof value === 'object') {
+    return mapValues(value, sortByName);
+  }
+  return value;
 }
 
 function deepEqualOrdered(a, b) {
@@ -983,6 +1034,17 @@ const oracleSeed = Number(process.env.ORACLE_SEED ?? 20260901);
 const oracleCount = Number(process.env.ORACLE_COUNT ?? 200);
 testCases.push(...generateSeededCases(oracleSeed, oracleCount));
 
+// rawVariables holds JSON number texts that JSON.stringify would normalize, so
+// both engines read the same spelling (1.0 rather than 1).
+const mapValues = (obj, f) => Object.fromEntries(Object.entries(obj).map(([k, v]) => [k, f(v)]));
+const wireVariables = new Map();
+for (const tc of testCases) {
+  if (tc.rawVariables !== undefined) {
+    wireVariables.set(tc.id, mapValues(tc.rawVariables, JSON.rawJSON));
+    tc.variables = mapValues(tc.rawVariables, JSON.parse);
+  }
+}
+
 // 1. Run all cases against graphql-js
 const jsResults = new Map();
 for (const tc of testCases) {
@@ -1009,7 +1071,7 @@ const payload = JSON.stringify({
   cases: testCases.map(({ id, query, variables, operationName }) => ({
     id,
     query,
-    ...(variables !== undefined ? { variables } : {}),
+    ...(variables !== undefined ? { variables: wireVariables.get(id) ?? variables } : {}),
     ...(operationName !== undefined ? { operationName } : {}),
   })),
 });
@@ -1061,7 +1123,9 @@ for (const tc of testCases) {
     if (jsHasErr || grHasErr) {
       ok = false;
       reason = `Expected no errors (jsErrors=${jsHasErr}, grafirErrors=${grHasErr})`;
-    } else if (!deepEqualOrdered(jsRes.data, grRes.data)) {
+    } else if (tc.unordered
+      ? !deepEqual(sortByName(jsRes.data), sortByName(grRes.data))
+      : !deepEqualOrdered(jsRes.data, grRes.data)) {
       ok = false;
       reason = 'Data mismatch';
     }

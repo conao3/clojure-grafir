@@ -32,8 +32,10 @@
 
 
 (defn- review-case
-  [before after entry op scenario limits]
-  (let [opts (assoc (select-keys scenario [:ctx :variables]) :operation-name (:name op))
+  [store after entry op scenario limits]
+  (let [before (:schema store)
+        opts (cond-> (assoc (select-keys scenario [:ctx :variables]) :operation-name (:name op))
+               (some? (:limits store)) (assoc :limits (:limits store)))
         id {:document (:trusted/id entry) :operation (:name op) :scenario (:label scenario)}
         baseline (attempt before entry opts)
         ;; Validation on the old schema is not evidence about the new one.
@@ -73,7 +75,7 @@
         rows (vec (for [entry entries
                         op (:trusted/operations entry)
                         scenario scenarios]
-                    (review-case (:schema store) candidate entry op scenario budget)))]
+                    (review-case store candidate entry op scenario budget)))]
     {:summary (frequencies (map :status rows))
      :checks rows}))
 

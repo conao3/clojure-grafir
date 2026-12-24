@@ -175,6 +175,20 @@
        (<= v int32-max)))
 
 
+(defn- integral-value
+  "The integer a runtime variable value denotes, or nil. Serializations such as
+   JSON do not distinguish 1 from 1.0, so GraphQL interprets a number with an
+   empty fractional part as an integer input value."
+  [v]
+  (cond
+    (integer? v) v
+    (or (decimal? v)
+        (and (float? v) (Double/isFinite (double v))))
+    (let [n (bigint v)]
+      (when (== n v) n))
+    :else nil))
+
+
 (defn- valid-finite-number?
   [v]
   (and (number? v)
@@ -482,9 +496,10 @@
   [scalar-kw value path]
   (case scalar-kw
     :Int
-    (if (valid-int32? value)
-      (long value)
-      (throw (coercion-error (str "Expected 32-bit Int value, got " (pr-str value)) path)))
+    (let [n (integral-value value)]
+      (if (valid-int32? n)
+        (long n)
+        (throw (coercion-error (str "Expected 32-bit Int value, got " (pr-str value)) path))))
 
     :Float
     (if (valid-finite-number? value)
@@ -504,7 +519,7 @@
     :ID
     (cond
       (string? value) value
-      (integer? value) (str value)
+      (some? (integral-value value)) (str (integral-value value))
       :else (throw (coercion-error (str "Expected ID value (String or Int), got " (pr-str value)) path)))))
 
 

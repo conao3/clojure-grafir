@@ -3,7 +3,8 @@
   (:require
     [grafir.pg.adapter :as pg-adapter]
     [grafir.pg.exec :as pg-exec]
-    [grafir.pg.sql :as pg-sql]))
+    [grafir.pg.sql :as pg-sql]
+    [grafir.pg.sql.cursor :as pg-sql-cursor]))
 
 
 (defn adapter
@@ -50,10 +51,10 @@
 (defn encode-cursor
   "Encodes a keyset pagination cursor map into a URL-safe Base64 string."
   [cursor-map]
-  (pg-sql/encode-cursor cursor-map))
+  (pg-sql-cursor/encode-cursor cursor-map))
 
 
 (defn decode-cursor
   "Decodes a URL-safe Base64 keyset pagination cursor string into a Clojure map."
   [cursor-str]
-  (pg-sql/decode-cursor cursor-str))
+  (pg-sql-cursor/decode-cursor cursor-str))

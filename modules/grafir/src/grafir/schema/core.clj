@@ -996,6 +996,16 @@
           (throw (ex-info (str "Mutation root type " mutation-type " must be an :object")
                           {:grafir/error :invalid-root-type
                            :type mutation-type})))
+        ;; Root Mutation fields run only through :resolve. A field without one
+        ;; would answer null without performing any write.
+        (when has-mutation?
+          (doseq [[field-kw fdef] (sort-by (comp str key) (:fields (get all-types mutation-type)))]
+            (when-not (fn? (:resolve fdef))
+              (throw (ex-info (str "Unbound root field " (name mutation-type) "." (name field-kw)
+                                   ": a root Mutation field requires a :resolve function")
+                              {:grafir/error :unbound-root-field
+                               :type mutation-type
+                               :field field-kw})))))
         {:schema/version 1
          :description (:description schema-def)
          :query-type (when has-query? query-type)

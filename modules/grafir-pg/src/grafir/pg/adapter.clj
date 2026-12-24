@@ -7,6 +7,9 @@
     [grafir.auth :as auth]
     [grafir.pg.exec :as pg-exec]
     [grafir.pg.sql :as pg-sql]
+    [grafir.pg.sql.authz :as pg-sql-authz]
+    [grafir.pg.sql.filter :as pg-sql-filter]
+    [grafir.pg.sql.sort :as pg-sql-sort]
     [grafir.pg.types :as types]
     [grafir.schema.core :as schema]))
 
@@ -77,7 +80,7 @@
 
 (defn- validate-filter-op!
   [fk op]
-  (when-not (contains? pg-sql/supported-filter-ops op)
+  (when-not (contains? pg-sql-filter/supported-filter-ops op)
     (throw (ex-info (str "Unsupported filter operator " (pr-str op) " on " fk)
                     {:grafir/error :invalid-filter-op
                      :filter fk
@@ -164,9 +167,9 @@
                            (name type-name) "." (name field-name))
                       {:grafir/error :invalid-pg-args
                        :arg ak})))
-    (let [{:keys [column op pg-type]} (pg-sql/normalize-arg-spec ak spec)]
+    (let [{:keys [column op pg-type]} (pg-sql-filter/normalize-arg-spec ak spec)]
       (types/validate-ident! column)
-      (when-not (contains? pg-sql/supported-arg-ops op)
+      (when-not (contains? pg-sql-filter/supported-arg-ops op)
         (throw (ex-info (str "Unsupported :pg/args operator " (pr-str op) " on " (pr-str ak))
                         {:grafir/error :invalid-pg-args
                          :arg ak
@@ -501,6 +504,16 @@
         (:pg/pk-type pmeta))))
 
 
+(defn- compose-row-authz
+  "Combines the row rule of the target type with the row rule of the field
+   that reads it. A field rule narrows the type rule and never replaces it."
+  [type-rule field-rule]
+  (cond
+    (nil? field-rule) type-rule
+    (or (nil? type-rule) (= type-rule field-rule)) field-rule
+    :else [:and type-rule field-rule]))
+
+
 (defn- derive-step-ctx
   "Derives the flat :pg step keys from grafir's adapter-agnostic step-ctx
    (:field-def, :target-type-def, :parent-type-def, :selection). For a
@@ -533,18 +546,18 @@
                  :columns (build-columns node-def node-selection)
                  :col-types col-types
                  :column-map column-map
-                 :row-authz (or (:pg/row-authz fmeta) (:pg/row-authz tmeta))
+                 :row-authz (compose-row-authz (:pg/row-authz tmeta) (:pg/row-authz fmeta))
                  :filters-spec (:pg/filters fmeta)
                  :sorts-spec (:pg/sorts fmeta)
                  :arg-specs (:pg/args fmeta)
                  :pagination (:pg/pagination fmeta)
                  :max-offset (or (:pg/max-offset fmeta) (:max-offset opts) pg-sql/default-max-offset)
                  :max-in-values (or (:pg/max-in-values fmeta) (:max-in-values opts)
-                                    pg-sql/default-max-in-values)
+                                    pg-sql-filter/default-max-in-values)
                  :max-ilike-length (or (:pg/max-ilike-length fmeta) (:max-ilike-length opts)
-                                       pg-sql/default-max-ilike-length)
+                                       pg-sql-filter/default-max-ilike-length)
                  :max-ilike-wildcards (or (:pg/max-ilike-wildcards fmeta) (:max-ilike-wildcards opts)
-                                          pg-sql/default-max-ilike-wildcards)}
+                                          pg-sql-filter/default-max-ilike-wildcards)}
           connection?
           (assoc :connection? true
                  :has-previous? (boolean (or (:cursor args) (:after args)
@@ -633,18 +646,27 @@
 ;; Plan-time validation of masked columns
 ;; ---------------------------------------------------------------------------
 
+(defn- search-opt-in?
+  [fdef]
+  (true? (get-in fdef [:adapter-meta :pg/allow-filter-when-unauthorized?])))
+
+
 (defn- blocked-names
   "Returns the field names and columns of type-def that a query may not
-   filter, sort, or page over for ctx: :on-deny :mask fields (and, when
-   include-guarded? is true, every field with an :auth rule) whose rule does
-   not statically fold to :allow. Masked names reported without a type
-   definition are always blocked."
-  [type-def extra-masked ctx policies include-guarded?]
+   filter, sort, or page over for ctx: every field with an :auth rule
+   (:on-deny :mask or :error) whose rule does not statically fold to :allow.
+   When honor-opt-in? is true, an :on-deny :error field that declares
+   :pg/allow-filter-when-unauthorized? true is not blocked. Masked names
+   reported without a type definition are always blocked."
+  [type-def extra-masked ctx policies honor-opt-in?]
   (let [fields (:fields type-def)
         candidates (into (set extra-masked)
                          (keep (fn [[fk fdef]]
-                                 (when (or (= :mask (:on-deny fdef))
-                                           (and include-guarded? (some? (:auth fdef))))
+                                 (when (and (or (= :mask (:on-deny fdef))
+                                                (some? (:auth fdef)))
+                                            (not (and honor-opt-in?
+                                                      (not= :mask (:on-deny fdef))
+                                                      (search-opt-in? fdef))))
                                    fk)))
                          fields)]
     (reduce
@@ -664,8 +686,8 @@
 (defn- active-sort-target
   "Returns [sort-key column] for the sort the step will use."
   [sorts-spec sort-arg default-key]
-  (let [by (or (:by (pg-sql/normalize-sort-arg sort-arg)) default-key)
-        [k spec] (pg-sql/lookup-sort-spec sorts-spec by)]
+  (let [by (or (:by (pg-sql-sort/normalize-sort-arg sort-arg)) default-key)
+        [k spec] (pg-sql-sort/lookup-sort-spec sorts-spec by)]
     [(or k by) (or (:column spec) by)]))
 
 
@@ -685,10 +707,10 @@
                              (:pg/masked-fields field-ir)
                              (when-not connection?
                                (get-in target [:adapter-meta :pg/masked-fields])))
-        blocked (blocked-names node-def extra-masked ctx policies false)
-        sort-blocked (if connection?
-                       (blocked-names node-def extra-masked ctx policies true)
-                       blocked)
+        blocked (blocked-names node-def extra-masked ctx policies true)
+        ;; Cursors and connection edges return the sort value itself.
+        cursor-blocked (blocked-names node-def extra-masked ctx policies false)
+        sort-blocked (if connection? cursor-blocked blocked)
         filters-spec (or (:pg/filters fmeta) {})
         sorts-spec (or (:pg/sorts fmeta) {})
         filter-arg (:filter args)
@@ -700,7 +722,7 @@
       (doseq [fk (keys filter-arg)]
         (let [fk (if (string? fk) (keyword fk) fk)
               fspec (get filters-spec fk)
-              cols (if (some? fspec) (pg-sql/filter-columns fk fspec) [fk])]
+              cols (if (some? fspec) (pg-sql-filter/filter-columns fk fspec) [fk])]
           (when (hit? blocked (cons fk cols))
             (throw (ex-info (str "Cannot filter on masked column: " (pr-str (first cols)))
                             {:grafir/error :masked-column-in-filter
@@ -709,7 +731,7 @@
     ;; :pg/args mapped arguments
     (doseq [[ak spec] (:pg/args fmeta)]
       (when (contains? args ak)
-        (let [{:keys [column]} (pg-sql/normalize-arg-spec ak spec)]
+        (let [{:keys [column]} (pg-sql-filter/normalize-arg-spec ak spec)]
           (when (hit? blocked [column])
             (throw (ex-info (str "Cannot filter on masked column: " (pr-str column))
                             {:grafir/error :masked-column-in-filter
@@ -730,7 +752,7 @@
                             (get-in node-def [:adapter-meta :pg/pk])
                             :id)
             [sk col] (active-sort-target sorts-spec sort-arg default-key)]
-        (when (hit? sort-blocked [sk col])
+        (when (hit? cursor-blocked [sk col])
           (throw (ex-info (str "Cannot use cursor pagination over masked column: " (pr-str col))
                           {:grafir/error :masked-column-in-cursor
                            :column col})))))
@@ -853,13 +875,13 @@
         (validate-type-auth-fields! type-name type-def pg-columns policies)
         (when (some? row-authz)
           (auth/validate-rule row-authz policies)
-          (pg-sql/validate-sql-rule! row-authz policies)
+          (pg-sql-authz/validate-sql-rule! row-authz policies)
           (let [{:keys [column-map col-types]}
                 (type-column-info {:fields (:fields type-def)
                                    :adapter-meta {:pg/pk pk
                                                   :pg/pk-type pk-type
                                                   :pg/columns pg-columns}})]
-            (doseq [c (sort-by name (pg-sql/in-rule-columns row-authz policies))]
+            (doseq [c (sort-by name (pg-sql-authz/in-rule-columns row-authz policies))]
               (when-not (or (contains? col-types c)
                             (contains? col-types (get column-map c)))
                 (throw (ex-info (str "[:in] row authorization over " (pr-str c) " on " (name type-name)
@@ -905,6 +927,7 @@
               pg-row-authz (:pg/row-authz field-def)
               pg-args (:pg/args field-def)
               pg-max-offset (:pg/max-offset field-def)
+              allow-search (:pg/allow-filter-when-unauthorized? field-def)
               pg-limits (select-keys field-def input-limit-keys)
               connection? (:pg/connection? field-def)
               field-args (or (:args field-def) {})
@@ -941,6 +964,18 @@
                              :max-offset pg-max-offset})))
           (doseq [[k v] pg-limits]
             (validate-input-limit! k v ctx-str))
+          (when (some? allow-search)
+            (when-not (boolean? allow-search)
+              (throw (ex-info (str "Invalid :pg/allow-filter-when-unauthorized? on " ctx-str ": must be a boolean")
+                              {:grafir/error :invalid-search-opt-in
+                               :type type-name
+                               :field field-name})))
+            (when (and allow-search (= :mask on-deny))
+              (throw (ex-info (str ":pg/allow-filter-when-unauthorized? cannot be used on :on-deny :mask field "
+                                   ctx-str)
+                              {:grafir/error :invalid-search-opt-in
+                               :type type-name
+                               :field field-name}))))
           (when (and (some? connection?) (not (boolean? connection?)))
             (throw (ex-info (str "Invalid :pg/connection? on " ctx-str ": must be a boolean")
                             {:grafir/error :invalid-connection-type})))
@@ -949,10 +984,10 @@
                             {:grafir/error :invalid-connection-type})))
           (when (some? pg-row-authz)
             (auth/validate-rule pg-row-authz policies)
-            (pg-sql/validate-sql-rule! pg-row-authz policies))
+            (pg-sql-authz/validate-sql-rule! pg-row-authz policies))
           ;; A masked column compiles its rule into SQL CASE WHEN.
           (when (and (= :mask on-deny) (some? (:auth field-def)) (not resolver?))
-            (pg-sql/validate-sql-rule! (:auth field-def) policies))
+            (pg-sql-authz/validate-sql-rule! (:auth field-def) policies))
           ;; Fail closed: every argument of a SQL-backed field must be
           ;; interpreted by grafir-pg, never silently ignored.
           (when-not resolver?
@@ -984,6 +1019,7 @@
             (some? pg-args) (assoc :pg/args pg-args)
             (some? pg-pagination) (assoc :pg/pagination pg-pagination)
             (some? pg-max-offset) (assoc :pg/max-offset pg-max-offset)
+            (true? allow-search) (assoc :pg/allow-filter-when-unauthorized? true)
             (seq pg-limits) (merge pg-limits)
             (true? connection?) (assoc :pg/connection? true)
             (and (true? connection?) (int? (:max field-def))) (assoc :pg/page-max (:max field-def))

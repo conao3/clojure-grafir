@@ -89,6 +89,24 @@ theorem resolveBatch_eq [BEq Key] [LawfulBEq Key] (key : Slot → Key) (mismatch
       rw [lookup_zip_map read (requested slot member)]
       exact (pointwise (key slot) (requested slot member)).symm
 
+/-! Executable instance over natural-number keys, values, and error codes. `leanfran` generates it
+for the JVM test suite, which compares the executor's batch path against this model. -/
+
+/-- The keys one batch call requests: the distinct slot keys in first-seen order. -/
+def requestKeys (slots : List Nat) : List Nat :=
+  slots.eraseDups
+
+/-- `resolveBatch` for a loader that has already answered `requestKeys slots` with `reply`. -/
+def resolveReply (mismatch : Nat) (reply : Except Nat (Reply Nat Nat)) (slots : List Nat) :
+    List (Except Nat (Option Nat)) :=
+  resolveBatch id mismatch (fun _ => reply) slots
+
+/-- The executable instance is `resolveBatch` at the identity key function. -/
+theorem resolveReply_eq (mismatch : Nat) (load : List Nat → Except Nat (Reply Nat Nat))
+    (slots : List Nat) :
+    resolveReply mismatch (load (requestKeys slots)) slots = resolveBatch id mismatch load slots := by
+  simp [resolveReply, requestKeys, resolveBatch]
+
 /-- Inputs to the actual Lean shaper and the executor's separate field-error side channel. -/
 structure ShapeInput (FieldErrors : Type) where
   specs : Array Shaper.FieldSpec
@@ -151,5 +169,23 @@ theorem resolve_wrong_length (err : Nat) :
     resolveBatch id err
       (fun _ => .ok (.positional [none] : Reply Nat Nat)) [3, 1, 3] =
       [.error err, .error err, .error err] := rfl
+
+theorem requestKeys_first_seen :
+    requestKeys [3, 1, 3, 2, 1] = [3, 1, 2] := rfl
+
+theorem resolveReply_positional (value : Nat) :
+    resolveReply 1 (.ok (.positional [some value, none, some (value + 1)])) [3, 1, 3, 2, 1] =
+      [.ok (some value), .ok none, .ok (some value), .ok (some (value + 1)), .ok none] := rfl
+
+theorem resolveReply_keyed (value : Nat) :
+    resolveReply 1 (.ok (.keyed [(3, none), (2, some value)])) [1, 2, 3, 2] =
+      [.ok none, .ok (some value), .ok none, .ok (some value)] := rfl
+
+theorem resolveReply_wrong_length (err : Nat) :
+    resolveReply err (.ok (.positional [none])) [3, 1, 3] =
+      [.error err, .error err, .error err] := rfl
+
+theorem resolveReply_group_error (err : Nat) :
+    resolveReply 1 (.error err) [3, 1, 3] = [.error err, .error err, .error err] := rfl
 
 end Grafir.Batching

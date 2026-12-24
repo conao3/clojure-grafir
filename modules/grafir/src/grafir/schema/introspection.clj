@@ -5,7 +5,8 @@
   (:require
     [clojure.data.json :as json]
     [clojure.string :as str]
-    [grafir.auth :as auth]))
+    [grafir.auth :as auth]
+    [grafir.error :as error]))
 
 
 (def ^:private kind->gql-string
@@ -21,7 +22,7 @@
 
 (def ^:private include-deprecated-arg
   {:includeDeprecated {:name :includeDeprecated
-                       :type :Boolean
+                       :type [:non-null :Boolean]
                        :description nil
                        :has-default? true
                        :default false
@@ -453,16 +454,14 @@
    Returns true when allowed, or throws a public ex-info authorization error."
   [compiled-schema ctx]
   (when (false? (:introspection? compiled-schema))
-    (throw (ex-info "GraphQL introspection is disabled"
-                    {:grafir/error :introspection-disabled
-                     :grafir/public? true
-                     :extensions {:code "INTROSPECTION_DISABLED"}})))
+    (throw (error/public-error nil "GraphQL introspection is disabled"
+                               {:code "INTROSPECTION_DISABLED"
+                                :data {:grafir/error :introspection-disabled}})))
   (when-let [rule (:introspection-auth compiled-schema)]
     (when-not (auth/eval-record rule ctx nil (:policies compiled-schema))
-      (throw (ex-info "Unauthorized GraphQL introspection request"
-                      {:grafir/error :introspection-unauthorized
-                       :grafir/public? true
-                       :extensions {:code "FORBIDDEN"}}))))
+      (throw (error/public-error nil "Unauthorized GraphQL introspection request"
+                                 {:code "FORBIDDEN"
+                                  :data {:grafir/error :introspection-unauthorized}}))))
   true)
 
 

@@ -31,7 +31,7 @@ check-cljsound:
 	bash scripts/check-cljsound.sh
 
 check-examples:
-	clojure -M scripts/check-examples.clj README.md docs/plan-review.md docs/analyze.md docs/generics.md docs/operation-review.md
+	clojure -M scripts/check-examples.clj README.md docs/plan-review.md docs/analyze.md docs/generics.md docs/operation-review.md docs/http.md docs/postgres.md
 
 bench:
 	clojure -J-Xms512m -J-Xmx512m -M bench/execute.clj 500 1000

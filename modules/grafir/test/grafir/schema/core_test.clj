@@ -84,7 +84,8 @@
   (testing "accepts Mutation fields with explicit :auth :allow"
     (let [s (schema/compile-schema
               {:types {:Query {:fields {:ok {:type :Boolean}}}
-                       :Mutation {:fields {:login {:type :Boolean :auth :allow}}}}})]
+                       :Mutation {:fields {:login {:type :Boolean :auth :allow
+                                                   :resolve (constantly true)}}}}})]
       (is (= :allow (:auth (schema/get-field s :Mutation :login))))))
 
   (testing "rejects :protected? true object fields without :auth"

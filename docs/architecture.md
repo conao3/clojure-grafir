@@ -43,9 +43,13 @@ conao3/clojure-grafir/
 │   │   │   ├── auth.clj      # Declarative fail-closed authorization predicates
 │   │   │   ├── budget.clj    # CI operation budget checks
 │   │   │   ├── core.clj      # Public API facade
-│   │   │   ├── exec.clj      # Reference Executor (serial root mutations, level batching)
+│   │   │   ├── deadline.clj  # Request deadline arithmetic and checks
+│   │   │   ├── error.clj     # Public error catalog, constructors, and masking
+│   │   │   ├── exec.clj      # Reference Executor entry point
+│   │   │   ├── exec/         # Read levels, serial root mutations, shared helpers
 │   │   │   ├── generics.clj  # Generic output type and typed-result expansion
 │   │   │   ├── http.clj      # Ring GraphQL-over-HTTP handler
+│   │   │   ├── http/         # Request parsing, document resolution, response encoding
 │   │   │   ├── kernel.clj    # EDN <-> flat-array lowering/lifting bridge
 │   │   │   ├── otel.clj      # OpenTelemetry span bridge
 │   │   │   ├── plan.clj      # Pure deterministic planner + Trusted Documents cache
@@ -56,7 +60,8 @@ conao3/clojure-grafir/
 │       ├── deps.edn
 │       ├── src/grafir/pg/
 │       │   ├── types.clj     # PG type mapping and safe SQL identifier validation
-│       │   ├── sql.clj       # Per-level batch SQL, LATERAL Top-N, WHERE/CASE WHEN authz
+│       │   ├── sql.clj       # Per-level batch SQL and LATERAL Top-N assembly
+│       │   ├── sql/          # Authorization, filter, sort, cursor, and value compilers
 │       │   ├── exec.clj      # next.jdbc runner, read snapshots, tx handoff, error masking
 │       │   ├── adapter.clj   # grafir.adapter implementation for :pg
 │       │   └── core.clj      # Public API facade
@@ -67,6 +72,18 @@ conao3/clojure-grafir/
 ├── scripts/                  # Generated code, docs examples, OTEL, cljsound, and PG checks
 └── test-oracle/              # Differential test suite against graphql-js
 ```
+
+## Stable API
+
+The public functions, protocols, and vars of these namespaces are the stable API:
+
+- `grafir.core`: schema compilation, planning, review, execution, and HTTP entry points.
+- `grafir.auth`: authorization rule validation and evaluation.
+- `grafir.adapter`: data-source adapter protocols.
+- `grafir.http`: Ring handler, planning middleware, and their defaults.
+- `grafir.pg.core`: PostgreSQL adapter, SQL compilers, and cursor helpers.
+
+The schema and option keys, Plan IR version 1, and [error codes](errors.md) described in the documentation are part of the same contract. `grafir.api-test` and `grafir.pg.api-test` snapshot every public var with its arities. All other namespaces are internal and can change in any release. [CHANGELOG.md](../CHANGELOG.md) lists user-visible changes.
 
 ## Two-Layer Verified Kernel Boundary
 
@@ -119,6 +136,8 @@ The Lean theorems reason over the flat arrays passed into the kernel. The obliga
 - **Input coercion and validation**: the lexer, parser, validator, and coercion rules run in Clojure and pass differential checks against `graphql-js`.
 - **SQL generation soundness**: `grafir-pg` compiles row rules, column masks, filters, sorts, cursors, and per-parent Top-N into SQL; integration tests against live PostgreSQL verify identifier validation, parameter binding, and result semantics.
 - **`leanfran` codegen fidelity**: generated Clojure under `grafir.generated.*` must match the Lean definitions; `make check-generated` pins generated sources to `lean/`, and `test.check` mirror tests exercise them.
+- **`leanfran` runtime version**: generated code links against `leanfran.runtime`, so `modules/grafir/deps.edn` pins `io.github.conao3/leanfran` to the release of the generator in `flake.lock`. `make check-generated` fails when the two versions differ.
+- **Batching correspondence**: the generated `Grafir.Batching` functions ship only on the test classpath. A `test.check` property compares them with the `grafir.exec` batch path on random parents and loader replies.
 
 ## Schema Definition and Data-Source Adapter Contract
 
@@ -157,13 +176,17 @@ Field options include `:deny-code` (custom `extensions.code` on authorization de
 | `:allow` / `:deny`, named policy keywords | constants and reusable policies |
 | `[:role r]` | `ctx` carries role `r` in `:roles` or `:auth/roles` |
 | `[:authenticated]` | `ctx` carries a principal (`:user-id`, `:ctx/user-id`, `:sub`, or `:ctx/sub`) |
-| `[:self f]` | record field `f` equals the principal |
-| `[:= a b]` | equality; fails closed when a `:ctx/*` or `:arg/*` operand is `nil` |
-| `[:in a coll]` | membership; fails closed when `a` is `nil` or `coll` is `nil`, empty, or not a collection |
+| `[:self f]` | record field `f` equals the principal; fails closed without a principal or when `f` is `nil` |
+| `[:= a b]` | equality; fails closed when a referenced operand is `nil`; a literal `nil` operand is a NULL check |
+| `[:in a coll]` | membership; fails closed when `a` or a referenced `coll` is `nil`; an empty `coll` has no members |
 | `[:is-null f]` | record field `f` is `nil` (intentional NULL check) |
 | `[:ctx-fn f]` | `(f ctx)`, evaluated at plan time |
 | `[:record-fn f]` | `(f ctx record)`, evaluated per record at runtime |
 | `[:and ...]`, `[:or ...]`, `[:not p]` | boolean combinators |
+
+Rules evaluate in three values: allow, deny, and missing. A comparison is missing when a value it needs is absent. `[:not p]` swaps allow and deny and keeps missing, `[:and ...]` denies if any branch denies, `[:or ...]` allows if any branch allows, and a missing result denies access. `[:not [:= :tenant_id :ctx/tenant]]` therefore rejects a request without a tenant instead of allowing it. `:pg/row-authz` SQL follows the same table with `NULL` as missing, and a differential property test compares both evaluators against live PostgreSQL.
+
+A principal that is `nil` or a blank string counts as absent. Schema compilation rejects a literal right operand of `:in` that is empty or not a set or vector.
 
 Operands can be `:ctx/<k>` (execution context), `:arg/<k>` or `[:arg :k]` (coerced field arguments, allowing root Query and Mutation rules to evaluate at plan time in `explain`), other keywords (record fields), or literals (use a set for a literal collection). `java.util.UUID` values compare equal to their string form. The compiler rejects the legacy `[:fn f]` predicate.
 
@@ -236,9 +259,11 @@ Adapters may also implement optional protocols to customize planning, field read
 - `:partial`: one or more nullable root Query fields failed static authorization and emit no steps, while allowed siblings plan as usual.
 - `:denied`: a Non-Null root Query field or any root Mutation field failed static authorization, yielding zero steps.
 
-The cost tree adds one item node per list element at each list nesting level, ensuring the Lean-verified `costBound` bounds all shaped nodes including scalar list items. Plan metadata records the planning `ctx` and source document; passing a pre-compiled plan to `execute` with a different `ctx` triggers re-planning (or fails with `PLAN_CTX_MISMATCH` if the plan has no source).
+The cost tree adds one item node per list element at each list nesting level, ensuring the Lean-verified `costBound` bounds all shaped nodes including scalar list items. Plan metadata records the planning `ctx`, variables, operation name, and source document. `execute` reuses a plan as is when `ctx` matches and any `:variables` and `:operation-name` it receives equal the planned ones. Otherwise it plans again from the source, and the caller's `:limits`, `:max-cost`, and `:budget` replace the planned ones. A plan without a source (for example after an EDN round trip) fails with `PLAN_CTX_MISMATCH` or `PLAN_INPUT_MISMATCH`.
 
-Trusted Documents (`grafir.plan/trusted-store`) pre-register approved documents by ID and SHA-256 hash. Each stored entry holds only request-independent data: the parsed and validated AST, `:trusted/operations`, and `:trusted/fragments`. `explain` and `execute` skip parsing and validation, then bind `ctx` and variables per request (operation selection, coercion, static authorization, adapter steps), keeping principal-specific values out of the store. `grafir.plan/find-trusted` looks up an entry without throwing.
+A field selected through an interface or union plans once per possible object type unless its plan is the same for all of them. Each planned selection carries `:type-conditions` and brings the `:auth`, `:requires`, resolver, and adapter of its object type, so rules and helper fields of a concrete type apply under an abstract selection.
+
+Trusted Documents (`grafir.core/trusted-store`) pre-register approved documents by ID and SHA-256 hash. A keyword or symbol ID also resolves by its string form, including the namespace (`:board/top` is `"board/top"`). Two IDs that share a string form fail with `:duplicate-trusted-document-id`. The optional third argument `{:limits {...}}` sets the pre-plan limits for parsing and validating every registered document. Each stored entry holds only request-independent data: the parsed and validated AST, `:trusted/operations`, and `:trusted/fragments`. `explain` and `execute` skip parsing and validation, then bind `ctx` and variables per request (operation selection, coercion, static authorization, adapter steps), keeping principal-specific values out of the store. `grafir.plan/find-trusted` looks up an entry without throwing.
 
 Coercion errors include `extensions.argumentPath` starting at the argument or variable name (for example `["input" "address" "zip"]`).
 
@@ -264,16 +289,27 @@ Reports omit internal selections, argument maps, SQL text, authorization express
 
 ## Validation (`grafir.gql.validate`)
 
+`:limits` bounds the work before planning:
+
+| Key | Default | Bounds |
+|---|---:|---|
+| `:max-doc-bytes` | 65536 | UTF-8 document size |
+| `:max-tokens` | 10000 | lexical tokens |
+| `:max-parse-depth` | 128 | nesting of selections, values, and types while parsing |
+| `:max-depth` | 16 | selection depth |
+| `:max-aliases` | 64 | aliased fields |
+| `:max-errors` | 100 | reported validation errors |
+
 When `:introspection?` is `false`, selecting `__schema` or `__type` on the query root fails validation with `{:errors [...]}` (no `:data`, zero steps planned or run), `extensions` `{:validationErrorCode "INTROSPECTION_DISABLED" :code "GRAPHQL_VALIDATION_FAILED"}`, and the configured `:introspection-disabled-message` when set. `__typename` remains available. `:introspection-auth` depends on `ctx` and runs at plan time.
 
 ## Execution Model (`grafir.exec`)
 
-1. **Root mutations**: Root Mutation fields run one after another in document order. Each mutation's returned selection set runs through the level-by-level executor and receives any `:grafir/ctx-updates` returned by the resolver. An optional `:wrap-mutation (fn [ctx field-info thunk])` wraps each root mutation and its selection set: `(thunk overrides)` merges `overrides` (such as `{:pg/tx tx}`) into `ctx` and throws if the field records an error, letting a transaction wrapper roll back while resolving the field to `null` and keeping the original child error path. When an error bubbles to root `data`, later root writes do not run while earlier commits remain in effect. A failure contained by a nullable boundary allows later root writes to proceed. A typed business result marked `:rollback? true` raises the rollback signal through `:wrap-mutation` while preserving the shaped result when its selection succeeds.
+1. **Root mutations**: Root Mutation fields run one after another in document order. Each mutation's returned selection set runs through the level-by-level executor and receives any `:grafir/ctx-updates` returned by the resolver. An optional `:wrap-mutation (fn [ctx field-info thunk])` wraps each root mutation and its selection set: `(thunk overrides)` merges `overrides` (such as `{:pg/tx tx}`) into `ctx` and throws if the field records an error, letting a transaction wrapper roll back while resolving the field to `null` and keeping the original child error path. When an error bubbles to root `data`, later root writes do not run while earlier commits remain in effect. A failure contained by a nullable boundary allows later root writes to proceed. A wrapper can call its thunk again to retry: each attempt starts without the errors of the previous one. Every root mutation needs a resolver, so a schema without one fails with `:unbound-root-field`. A typed business result marked `:rollback? true` raises the rollback signal through `:wrap-mutation` while preserving the shaped result when its selection succeeds.
 2. **Level-by-level reads**: Read selections execute breadth-first by depth. Sibling parents sharing `(type, field, normalized-args)` combine into one deduplicated call. A `:batch-resolve` loader must return a map keyed by parent, `nil`, or a sequence with one entry per unique parent; any other shape fails the field.
 3. **List bounds**: Resolvers, batch loaders, and adapters that return more items than the field's effective list max fail with `LIST_LIMIT_EXCEEDED`, preserving the soundness of the static cost bound.
-4. **Deadlines and telemetry**: `:timeout-ms` tracks remaining request budget (passing it to each adapter step), checks `Thread/interrupted` and deadlines, and emits `:on-event` hooks around parse, plan, step execution (with `:error? true` on failure), and shaping.
+4. **Deadlines and telemetry**: `:timeout-ms` tracks remaining request budget (passing it to each adapter step), checks `Thread/interrupted` and deadlines, and emits `:on-event` hooks around parse, plan, step execution (with `:error? true` on failure), and shaping. Resolvers, batch loaders, and `:wrap-mutation` read the deadline from `ctx` as `:grafir/deadline-ns`, a `System/nanoTime` value that is present only when the request has a timeout.
 5. **Exception masking**: Unexpected `Exception` instances (not JVM `Error`) mask to `"Internal server error"` (`INTERNAL_SERVER_ERROR`) and forward to `:on-error (fn [{:keys [throwable path step phase]}])`. Explicit domain errors (`ex-info` with `{:grafir/public? true :extensions ...}`) pass through intact.
-6. **Error codes**: Denials carry `UNAUTHENTICATED`, `FORBIDDEN`, or the field's `:deny-code`; coercion carries `BAD_USER_INPUT`; validation carries `GRAPHQL_VALIDATION_FAILED`; masked exceptions carry `INTERNAL_SERVER_ERROR`.
+6. **Error codes**: Denials carry `UNAUTHENTICATED`, `FORBIDDEN`, or the field's `:deny-code`; coercion carries `BAD_USER_INPUT`; validation carries `GRAPHQL_VALIDATION_FAILED`; masked exceptions carry `INTERNAL_SERVER_ERROR`. [Errors](errors.md) lists every code.
 7. **Kernel shaping**: All raw result trees run through `grafir.kernel/shape-result`. The bridge freezes request-local buffers into vectors before invoking generated code.
 8. **Execution cost cap**: `:max-cost` applies to precompiled plans as well, including plans rebound to a new context, before any resolver or adapter executes.
 9. **Source locations**: Set `:error-locations? true` on `execute`, `analyze`, or `ring-handler` to attach source line and column to execution errors. Locations come from the field selections that survived directive evaluation and apply to the runtime object type. A merged field can report more than one location; an error at a list index points to the enclosing field and retains the index in its response path. Request errors remain independent of the option. Invalid variable values point to the variable declaration and retain any nested input path in `extensions.argumentPath`.
@@ -281,7 +317,9 @@ When `:introspection?` is `false`, selecting `__schema` or `__type` on the query
 
 ## HTTP (`grafir.http`)
 
-`ring-handler` requires `Content-Type: application/json` or `application/graphql` on `POST` (returning HTTP 415 otherwise to block simple cross-site form posts), enforces `:max-body-bytes` (default 1 MiB, HTTP 413) on both `Content-Length` and stream reads, returns HTTP 500 for unexpected exceptions (including inside `:context-fn`), and accepts `:adapter-ctx-fn (fn [request ctx])`, `:on-error`, and `:wrap-mutation`.
+The [HTTP guide](http.md) shows how to configure a handler. This section specifies its behavior.
+
+`ring-handler` requires `Content-Type: application/json` or `application/graphql` on `POST` (returning HTTP 415 otherwise to block simple cross-site form posts), enforces `:max-body-bytes` (default 1 MiB, HTTP 413) on both `Content-Length` and stream reads, accepts a `POST` `:body` that upstream middleware already decoded into a map (or into a sequence for a batch) in both dialects and leaves the size limit of that body to the middleware, returns HTTP 500 for unexpected exceptions (including inside `:context-fn`), and accepts `:adapter-ctx-fn (fn [request ctx])`, `:on-error`, and `:wrap-mutation`.
 
 Each request crosses two stages:
 1. **HTTP stage**: CSRF prevention, request parsing, `Accept` negotiation, and `:context-fn`. Errors here reject the HTTP request without `:result-headers` and pass through `:error-response-fn (fn [request error-kind response])`.
@@ -294,10 +332,12 @@ JSON bodies serialize `errors` before `data` and order each error's keys as `mes
 - **HTTP status policy**: GraphQL responses without `data` use `:request-error-status` (default 200 for `application/json`, 400 for `application/graphql-response+json`) or 500 when an error carries `INTERNAL_SERVER_ERROR`; responses with `data` return 200. With `:error-http-extensions? true`, the first error carrying `extensions.http {:status n :headers {...}}` overrides status and headers even when `data` is present, and strips `extensions.http`. `:error-locations? true` also includes source locations on execution errors, for both single and batched requests. `:default-error-code` supplies fallback `extensions.code` values, and `:format-error (fn [error])` post-processes each error.
 - **Per-request timeout**: The handler resolves each request's timeout from `:timeout-ms-fn (fn [request])`, then `:grafir/timeout-ms` on the Ring request, then static `:timeout-ms`. The budget spans both planning and execution across single and batched requests; exhaustion returns `TIMEOUT`. `wrap-plan` uses the same deadline rules, letting AWS Lambda handlers build `ring-handler` once at cold start and pass `Lambda-Runtime-Deadline-Ms` per invocation.
 - **Content negotiation**: The handler parses `Accept` media ranges with `q` weights. Each entry in `:media-types` (default `[:graphql-response+json :json]`) takes the `q` of its most specific matching range (exact, `application/*`, `*/*`), with `q=0` excluding it. Highest `q` wins, breaking ties by specificity and then `:media-types` order (also used when `Accept` is absent or excludes all types). `:reject-unacceptable? true` turns total exclusion into HTTP 406 (`BAD_REQUEST`) after request validation and before planning.
-- **Trusted Documents and APQ**: `documentId` resolves through `:trusted-store` (`UNTRUSTED_DOCUMENT` if missing). Apollo's APQ hash (`extensions.persistedQuery.sha256Hash` in `POST` or `GET`) resolves registered entries, falling back to an accompanying `query` unless `:trusted-only? true` (`UNTRUSTED_DOCUMENT`), or returning `PERSISTED_QUERY_NOT_FOUND` when no `query` accompanies an unknown hash. Adding `:apq {:cache (grafir.http/apq-cache-atom) :max-entries n}` enables Apollo's APQ registration protocol: `version` must equal `1` and any sent `query` must hash to `sha256Hash` (HTTP 400 `INTERNAL_SERVER_ERROR` otherwise). Validated queries register up to `:max-entries` (default 1000, evicting oldest); unknown hashes return `PERSISTED_QUERY_NOT_FOUND` with HTTP 200 and `Cache-Control: private, no-cache, must-revalidate`.
+- **Trusted Documents and APQ**: `documentId` resolves through `:trusted-store` (`UNTRUSTED_DOCUMENT` if missing). Apollo's APQ hash (`extensions.persistedQuery.sha256Hash` in `POST` or `GET`) resolves registered entries, falling back to an accompanying `query` unless `:trusted-only? true` (`UNTRUSTED_DOCUMENT`), or returning `PERSISTED_QUERY_NOT_FOUND` when no `query` accompanies an unknown hash. Adding `:apq {:cache (grafir.http/apq-cache-atom) :max-entries n :max-entry-bytes b}` enables Apollo's APQ registration protocol: `version` must equal `1` and any sent `query` must hash to `sha256Hash` (HTTP 400 `INTERNAL_SERVER_ERROR` otherwise). Validated queries register up to `:max-entries` (default 1000, evicting oldest); a query above `:max-entry-bytes` (default 65536 UTF-8 bytes) runs without registration. Building a handler with an invalid `:apq` option fails with `:invalid-option`; unknown hashes return `PERSISTED_QUERY_NOT_FOUND` with HTTP 200 and `Cache-Control: private, no-cache, must-revalidate`.
 - **Batching**: With `:allow-batch? true` (default `false`), a `POST` JSON array runs up to `:max-batch-size` operations (default 10). Empty arrays fail with HTTP 400 `BAD_USER_INPUT`; oversized batches fail with HTTP 400 `BATCH_LIMIT_EXCEEDED`. The handler plans all operations before running any, keeping per-item planning errors in place and checking the summed `:plan/cost-bound` against `:max-cost` (HTTP 400 `COST_LIMIT_EXCEEDED`, zero steps executed). Planned operations then execute in order under one `:timeout-ms` deadline and return a JSON array. `wrap-plan` attaches `:grafir/batch` and the summed `:grafir/cost-bound` and invokes `:on-plan` once per planned operation.
 
 ## PostgreSQL Adapter (`modules/grafir-pg/`)
+
+The [PostgreSQL guide](postgres.md) builds a schema step by step. This section specifies the adapter.
 
 `(grafir.pg.core/adapter opts)` accepts `:pg/datasource` (or `:datasource`), `:pg/consistent-read?`, `:max-offset` (default `10000`), `:max-in-values` (default `1000`), `:max-ilike-length` (default `256`), `:max-ilike-wildcards` (default `10`), and `:type-mappers`. It implements `DataSourceAdapter`, `PlanningAdapter`, `FieldValueAdapter`, and `OperationAdapter`.
 
@@ -307,11 +347,12 @@ JSON bodies serialize `errors` before `data` and order each error's keys as `mes
 |---|---|---|
 | `:pg/table`, `:pg/schema`, `:pg/pk`, `:pg/pk-type` | type (or root field) | table, PostgreSQL schema, primary key column, and its type |
 | `:pg/columns` | type | unexposed DB columns and their types (`{:author_id :uuid}` or `{:author_id {:pg/type :uuid}}`) usable by `:pg/row-authz`, `:requires`, and `:pg/parent-key` |
-| `:pg/row-authz` | type or field | row-level rule compiled into `WHERE` |
+| `:pg/row-authz` | type or field | row-level rule compiled into `WHERE`; a field rule adds to its target type's rule (`[:and type field]`) |
 | `:pg/column`, `:pg/type` | field | DB column name (defaults to the field name) and PostgreSQL type |
 | `:pg/fk`, `:pg/parent-key`, `:pg/parent-key-type`, `:pg/join` | relation field | child FK column, parent key field, its type, and many-to-many join table |
 | `:pg/args` | root or relation field | maps GraphQL arguments to predicates: `{:id :id}` or `{:id {:column :id :pg-type :uuid :op := :required? false}}` with ops `:= :!= :< :<= :> :>= :in :ilike` |
 | `:pg/filters`, `:pg/sorts` | list field | allowlisted `filter` and `sort` argument entries |
+| `:pg/allow-filter-when-unauthorized?` | field with `:auth` | `true` permits `filter`, `sort`, and `:pg/args` over this column when its rule does not allow the request; invalid with `:on-deny :mask` |
 | `:pg/pagination`, `:pg/max-offset` | list field | `:cursor`, `:offset`, or `:both` (default), and the maximum `offset` |
 | `:pg/max-in-values`, `:pg/max-ilike-length`, `:pg/max-ilike-wildcards` | root or relation field | per-field overrides of the adapter's client input limits |
 | `:pg/connection?` | connection field | Relay-style connection helper |
@@ -336,6 +377,7 @@ Column names and types resolve across the full target type (all column fields pl
 ### Filters, sorts, and pagination
 
 - **Filter ops**: `:=`, `:!=`, `:<`, `:<=`, `:>`, `:>=`, `:in`, `:ilike`, `:is-null` (`true` -> `IS NULL`, `false` -> `IS NOT NULL`), and `:ilike-any` over `:columns` (`{:search {:columns [:name :email] :op :ilike-any}}` -> `("_t"."name" ILIKE ? OR "_t"."email" ILIKE ?)`).
+- **NULL semantics**: a `null` value in `:=` matches zero rows; use `:is-null` to select NULL rows. `:!=` compiles to `IS DISTINCT FROM`, so it also returns rows whose column is NULL. `:pg/args` follow the same rules.
 - **Sort inputs**: `sort` accepts `{by: F, dir: D}` (including one-element lists), `[F D]`, or `F`. Field names can be strings or keywords, matching `:pg/sorts` exact-first then case-insensitive; directions are case-insensitive.
 - **Ordering and cursors**: `ORDER BY` places the sort column first with `NULLS LAST` (both directions), then primary key ascending. Keyset cursors (`{v, pk}`) continue with `(col > ? OR (col = ? AND pk > ?) OR col IS NULL)` (`<` for `DESC`), and a `NULL` cursor value continues with `(col IS NULL AND pk > ?)` so rows with NULL sort keys do not vanish.
 - **Pagination limits**: `:pg/pagination` rejects `cursor`/`after` on `:offset` fields and `offset` on `:cursor` fields; `offset` above `:pg/max-offset` (field), `:max-offset` (adapter), or `10000` fails at plan time.
@@ -350,18 +392,18 @@ The generated SQL fetches `LIMIT n + 1` rows (visible in `explain`) along with c
 
 ### SQL authorization
 
-Row-level predicates compile into parameterized `WHERE` clauses, and nullable `:on-deny :mask` fields compile into `CASE WHEN <pred> THEN "col" ELSE NULL END AS "col"` (returning `null` with zero errors). `grafir.auth/simplify-rule` first folds `[:role r]`, `[:authenticated]`, and `[:ctx-fn f]` against `ctx` and coerced arguments into `TRUE` or `FALSE`, reading the principal via `grafir.auth/ctx-user-id` (`:user-id`, `:ctx/user-id`, `:sub`, `:ctx/sub`).
+Row-level predicates compile into parameterized `WHERE` clauses, and nullable `:on-deny :mask` fields compile into `CASE WHEN <pred> THEN "col" ELSE NULL END AS "col"` (returning `null` with zero errors). `grafir.auth/simplify-rule` first folds `[:role r]`, `[:authenticated]`, and `[:ctx-fn f]` against `ctx` and coerced arguments into `TRUE` or `FALSE`, and folds a comparison with an absent value into `NULL::boolean`, reading the principal via `grafir.auth/ctx-user-id` (`:user-id`, `:ctx/user-id`, `:sub`, `:ctx/sub`).
 
 | Predicate | SQL |
 |---|---|
-| `[:self col]` | `"_t"."col" = ?` (`FALSE` without a principal) |
-| `[:= col :ctx/k]`, `[:= col :arg/k]` | `"_t"."col" = ?`, `FALSE` when the value is `nil` |
+| `[:self col]` | `"_t"."col" = ?` (`FALSE` without a principal, `NULL::boolean` inside `[:not ...]`) |
+| `[:= col :ctx/k]`, `[:= col :arg/k]` | `"_t"."col" = ?`; without a value, `FALSE`, or `NULL::boolean` inside `[:not ...]` |
 | `[:= col nil]` (literal), `[:is-null col]` | `"_t"."col" IS NULL` |
-| `[:in col rhs]` | `"_t"."col" = ANY(?::type[])` for `:ctx/*`, `:arg/*` / `[:arg :k]`, or a literal set or vector (sorted for stable SQL); `FALSE` when `rhs` is `nil` or empty; requires a known column type |
+| `[:in col rhs]` | `"_t"."col" = ANY(?::type[])` for `:ctx/*`, `:arg/*` / `[:arg :k]`, or a literal set or vector (sorted for stable SQL); `FALSE` when `rhs` is empty; without a value, `FALSE`, or `NULL::boolean` inside `[:not ...]`; requires a known column type |
 | `[:in value col]` | `? = ANY("_t"."col")` over an array column |
 | `[:and ...]`, `[:or ...]`, `[:not p]` | combined with constant folding |
 
-Because `[:record-fn f]` (even behind a named policy) and `[:in col col]` cannot translate to SQL, using them in `:pg/row-authz` or masked column rules fails schema compilation. Putting `:on-deny :mask` on a Non-Null field also fails compilation. Filtering, sorting, cursor pagination, or `:pg/args` over a masked column fails at plan time unless that column's `:auth` rule folds to `:allow` for the request `ctx`. Because connection cursors expose sort values, sorting a connection by any field whose `:auth` rule does not fold to `:allow` also fails at plan time.
+Because `[:record-fn f]` (even behind a named policy) and `[:in col col]` cannot translate to SQL, using them in `:pg/row-authz` or masked column rules fails schema compilation. Putting `:on-deny :mask` on a Non-Null field also fails compilation. Filtering, sorting, cursor pagination, or `:pg/args` over a column whose field has an `:auth` rule fails at plan time unless the rule folds to `:allow` for the request `ctx`, because row membership and order reveal the value. Declare `:pg/allow-filter-when-unauthorized? true` on an `:on-deny :error` field to accept that disclosure. Cursor pagination and connection sorts ignore the opt-in, since a cursor contains the sort value itself.
 
 ### Types and output alignment
 

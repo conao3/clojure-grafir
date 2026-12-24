@@ -9,7 +9,8 @@
     [grafir.adapter :as adapter]
     [grafir.core :as grafir]
     [grafir.pg.core :as pg]
-    [grafir.pg.sql :as sql]
+    [grafir.pg.sql.authz :as sql-authz]
+    [grafir.pg.sql.sort :as sql-sort]
     [grafir.pg.types :as types])
   (:import
     (java.time
@@ -222,9 +223,9 @@
                             [[{:by "RATING"}] [:rating :asc]]
                             [["rating" "DESC"] [:rating :desc]]
                             ["rating" [:rating :asc]]]]
-      (let [{:keys [by dir column]} (sql/resolve-sort {:rating {:column :rating}
-                                                       :view_count {:column :view_count}}
-                                                      arg :id {})]
+      (let [{:keys [by dir column]} (sql-sort/resolve-sort {:rating {:column :rating}
+                                                            :view_count {:column :view_count}}
+                                                           arg :id {})]
         (is (= expected [by dir]) (pr-str arg))
         (is (some? column)))))
 
@@ -301,37 +302,37 @@
 (deftest sql-authorization-parity-test
   (let [opts {:table-alias :_t :col-types {:org_id :uuid :tags [:array :text]}}]
     (testing "[:authenticated] folds statically"
-      (is (= {:sql "TRUE" :params []} (sql/compile-auth-pred [:authenticated] {:sub "x"} opts)))
-      (is (= {:sql "FALSE" :params []} (sql/compile-auth-pred [:authenticated] {} opts))))
+      (is (= {:sql "TRUE" :params []} (sql-authz/compile-auth-pred [:authenticated] {:sub "x"} opts)))
+      (is (= {:sql "FALSE" :params []} (sql-authz/compile-auth-pred [:authenticated] {} opts))))
 
     (testing "[:self] uses every grafir.auth principal key"
       (doseq [k [:user-id :ctx/user-id :sub :ctx/sub]]
         (is (= {:sql "\"_t\".\"id\" = ?" :params ["p"]}
-               (sql/compile-auth-pred [:self :id] {k "p"} opts)))))
+               (sql-authz/compile-auth-pred [:self :id] {k "p"} opts)))))
 
     (testing "[:in] compiles to = ANY and fails closed on nil or empty collections"
       (is (= "\"_t\".\"org_id\" = ANY(?::uuid[])"
-             (:sql (sql/compile-auth-pred [:in :org_id :ctx/org-ids] {:org-ids [org-a]} opts))))
+             (:sql (sql-authz/compile-auth-pred [:in :org_id :ctx/org-ids] {:org-ids [org-a]} opts))))
       (is (= "\"_t\".\"org_id\" = ANY(?::uuid[])"
-             (:sql (sql/compile-auth-pred [:in :org_id [:arg :orgs]] {} (assoc opts :args {:orgs [org-a]})))))
+             (:sql (sql-authz/compile-auth-pred [:in :org_id [:arg :orgs]] {} (assoc opts :args {:orgs [org-a]})))))
       (is (= "\"_t\".\"org_id\" = ANY(?::uuid[])"
-             (:sql (sql/compile-auth-pred [:in :org_id #{org-a}] {} opts))))
-      (is (= {:sql "FALSE" :params []} (sql/compile-auth-pred [:in :org_id :ctx/org-ids] {} opts)))
-      (is (= {:sql "FALSE" :params []} (sql/compile-auth-pred [:in :org_id :ctx/org-ids] {:org-ids []} opts)))
+             (:sql (sql-authz/compile-auth-pred [:in :org_id #{org-a}] {} opts))))
+      (is (= {:sql "FALSE" :params []} (sql-authz/compile-auth-pred [:in :org_id :ctx/org-ids] {} opts)))
+      (is (= {:sql "FALSE" :params []} (sql-authz/compile-auth-pred [:in :org_id :ctx/org-ids] {:org-ids []} opts)))
       (is (= {:sql "? = ANY(\"_t\".\"tags\")" :params ["x"]}
-             (sql/compile-auth-pred [:in :ctx/tag :tags] {:tag "x"} opts))))
+             (sql-authz/compile-auth-pred [:in :ctx/tag :tags] {:tag "x"} opts))))
 
     (testing "[:is-null] and := NULL semantics"
       (is (= {:sql "\"_t\".\"deleted_at\" IS NULL" :params []}
-             (sql/compile-auth-pred [:is-null :deleted_at] {} opts)))
+             (sql-authz/compile-auth-pred [:is-null :deleted_at] {} opts)))
       (is (= {:sql "FALSE" :params []}
-             (sql/compile-auth-pred [:= :org_id :ctx/org-id] {} opts)))
+             (sql-authz/compile-auth-pred [:= :org_id :ctx/org-id] {} opts)))
       (is (= {:sql "FALSE" :params []}
-             (sql/compile-auth-pred [:= :org_id :arg/org] {} (assoc opts :args {}))))
+             (sql-authz/compile-auth-pred [:= :org_id :arg/org] {} (assoc opts :args {}))))
       (is (= {:sql "\"_t\".\"org_id\" IS NULL" :params []}
-             (sql/compile-auth-pred [:= :org_id nil] {} opts)))
+             (sql-authz/compile-auth-pred [:= :org_id nil] {} opts)))
       (is (= {:sql "\"_t\".\"org_id\" = ?" :params [org-a]}
-             (sql/compile-auth-pred [:= :org_id :arg/org] {} (assoc opts :args {:org (str org-a)})))))
+             (sql-authz/compile-auth-pred [:= :org_id :arg/org] {} (assoc opts :args {:org (str org-a)})))))
 
     (testing "[:in] over a column without a known type is rejected at schema compile time"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"requires a known :pg/type"

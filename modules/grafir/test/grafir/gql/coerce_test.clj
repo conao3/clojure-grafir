@@ -57,7 +57,16 @@
     (is (coercion-error? #(coerce/coerce-literal test-schema :Int (parser/parse-value "1.5"))))
     (is (coercion-error? #(coerce/coerce-literal test-schema :Int (parser/parse-value "\"1\""))))
     (is (coercion-error? #(coerce/coerce-input-value test-schema :Int true)))
-    (is (coercion-error? #(coerce/coerce-input-value test-schema :Int 1.0))))
+    (is (coercion-error? #(coerce/coerce-literal test-schema :Int (parser/parse-value "1.0")))))
+
+  (testing "Int and ID variables: a number with an empty fractional part is an integer"
+    (doseq [v [1 1.0 1.0M (float 1.0)]]
+      (is (= 1 (coerce/coerce-input-value test-schema :Int v)) (pr-str v))
+      (is (= "1" (coerce/coerce-input-value test-schema :ID v)) (pr-str v)))
+    (is (= -2147483648 (coerce/coerce-input-value test-schema :Int -2147483648.0)))
+    (doseq [v [1.5 1.5M 2147483648.0 1e300 ##NaN ##Inf "1"]]
+      (is (coercion-error? #(coerce/coerce-input-value test-schema :Int v)) (pr-str v)))
+    (is (coercion-error? #(coerce/coerce-input-value test-schema :ID 1.5))))
 
   (testing "Float: finite doubles, int->double coercion, rejects NaN/Infinity/booleans"
     (is (= 3.14 (coerce/coerce-literal test-schema :Float (parser/parse-value "3.14"))))

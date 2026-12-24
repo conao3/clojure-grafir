@@ -76,8 +76,10 @@
     ;; Partial evaluation of :and
     (let [rule [:and [:role :admin] [:self :id]]]
       (is (= :deny (auth/static-eval rule {:roles #{:user}})))
-      (is (= :dynamic (auth/static-eval rule {:roles #{:admin}})))
-      (is (= [:self :id] (auth/simplify-rule rule {:roles #{:admin}}))))
+      (is (= :dynamic (auth/static-eval rule {:roles #{:admin} :user-id "u1"})))
+      (is (= [:self :id] (auth/simplify-rule rule {:roles #{:admin} :user-id "u1"})))
+      (is (= :deny (auth/static-eval rule {:roles #{:admin}}))
+          "[:self f] without a principal fails closed before any fetch"))
 
     ;; Partial evaluation of :not
     (is (= :deny (auth/static-eval [:not [:role :admin]] {:roles #{:admin}})))
@@ -98,7 +100,8 @@
     ;; Named policy resolution
     (let [policies {:admin-or-self [:or [:role :admin] [:self :id]]}]
       (is (= :allow (auth/static-eval :admin-or-self {:roles #{:admin}} policies)))
-      (is (= :dynamic (auth/static-eval :admin-or-self {:roles #{:member}} policies))))))
+      (is (= :dynamic (auth/static-eval :admin-or-self {:roles #{:member} :user-id "u1"} policies)))
+      (is (= :deny (auth/static-eval :admin-or-self {:roles #{:member}} policies))))))
 
 
 (deftest eval-record-test

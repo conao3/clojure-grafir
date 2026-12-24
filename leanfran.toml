@@ -4,3 +4,10 @@ lake-dir = "lean"
 output-dir = "modules/grafir/src"
 path = "grafir.generated"
 modules = ["Grafir.Cycle", "Grafir.Cost", "Grafir.Shaper"]
+
+[[generate]]
+lang = "clojure"
+lake-dir = "lean"
+output-dir = "modules/grafir/test"
+path = "grafir.generated"
+modules = ["Grafir.Batching"]
