@@ -126,6 +126,60 @@
 
 
 ;; ---------------------------------------------------------------------------
+;; Object-specific :requires
+;; ---------------------------------------------------------------------------
+
+(def ^:private owned-schema
+  (let [owned-fields {:ownerId {:type :ID}
+                      :secret {:type :String}}
+        protected-fields (assoc owned-fields
+                                :secret {:type :String
+                                         :auth [:self :ownerId]
+                                         :requires [:ownerId]
+                                         :on-deny :mask})]
+    (grafir/compile-schema
+      {:types {:Owned {:kind :interface :fields owned-fields}
+               :Plain {:interfaces [:Owned] :fields owned-fields}
+               :Guarded {:interfaces [:Owned] :fields protected-fields}
+               :Vault {:interfaces [:Owned] :fields protected-fields}
+               :Query {:fields {:items {:type [:list :Owned]
+                                        :resolve (fn [_ _ _]
+                                                   [{:__typename :Plain :ownerId "p" :secret "s1"}
+                                                    {:__typename :Guarded :ownerId "u1" :secret "s2"}
+                                                    {:__typename :Vault :ownerId "u2" :secret "s3"}])}}}}})))
+
+
+(defn- injected-requires
+  [query]
+  (into []
+        (comp (filter :internal?)
+              (map (juxt :parent-type :field-name :type-conditions)))
+        (node-fields (grafir/explain owned-schema query {:ctx {:user-id "u1"}}))))
+
+
+(deftest object-specific-requires-injection-test
+  (testing "a field selected on another object type does not satisfy :requires"
+    (is (= [[:Guarded :ownerId [:Guarded]]]
+           (injected-requires "{ items { ... on Plain { ownerId } ... on Guarded { secret } } }")))
+    (is (= [[:Vault :ownerId [:Vault]]]
+           (injected-requires "{ items { ... on Guarded { ownerId secret } ... on Vault { secret } } }"))))
+  (testing "a field selected on the same object type satisfies :requires"
+    (is (= [] (injected-requires "{ items { ... on Guarded { ownerId secret } } }")))
+    (is (= [] (injected-requires "{ items { ... on Guarded { secret } ... on Guarded { owner: ownerId } } }"))))
+  (testing "a field selected on every object type satisfies :requires"
+    (is (= [] (injected-requires "{ items { ownerId ... on Guarded { secret } } }")))
+    (is (= [] (injected-requires "{ items { ... on Owned { ownerId secret } } }"))))
+  (testing "each object type that lacks the field gets its own injection"
+    (is (= [[:Guarded :ownerId [:Guarded]] [:Vault :ownerId [:Vault]]]
+           (injected-requires "{ items { ... on Plain { ownerId } secret } }"))))
+  (testing "the injected field stays out of the response"
+    (is (= {:data {:items [{:ownerId "p"} {:secret "s2"} {:secret nil}]}}
+           (grafir/execute owned-schema
+                           "{ items { ... on Plain { ownerId } ... on Guarded { secret } ... on Vault { secret } } }"
+                           {:ctx {:user-id "u1"}})))))
+
+
+;; ---------------------------------------------------------------------------
 ;; Object-specific adapter steps
 ;; ---------------------------------------------------------------------------
 

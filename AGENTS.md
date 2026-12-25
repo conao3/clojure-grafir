@@ -39,7 +39,7 @@ Choose the internal structure, IR shapes, and where to use Lean proofs or Clojur
 
 - `nix develop`: development shell with JDK 25, Clojure, `clj-kondo`, `cljstyle`, Lean 4, `leanfran`, `leankeel`, PostgreSQL, and Node.js.
 - `make check-fast`: `nix fmt -- --ci`, `lake -d lean build --wfail`, `leankeel` proof-hygiene checks for `lean/` using `lean/leankeel.toml`, `make check-generated`, `clj-kondo`, `cljstyle check`, and `kaocha` unit + `test.check` suites for `grafir` and `grafir-pg` (unit).
-- `make check` runs `make check-fast`, `make test-oracle`, `make test-pg`, `make check-examples`, and `make test-otel`. CI runs `nix develop -c make check` and `nix develop -c make check-contracts`.
+- `make check` runs `make check-fast`, `make test-oracle`, `make test-pg`, `make check-examples`, and `make test-otel`. CI runs `nix develop -c make check`, `nix develop -c make audit`, `nix develop -c make check-contracts`, and `nix develop -c make jar`.
 - `make check-contracts`: runs the Clantic integration contract suite in `examples/contracts/`.
 - `make check-cljsound`: runs optional static type checks with `cljsound` against `examples/contracts/`.
 - `make playground`: starts the local loopback Playground server (`playground/server.clj`).

@@ -6,6 +6,7 @@
    adapter query metadata (such as parameterized SQL), and a Lean-verified
    static cost upper bound."
   (:require
+    [clojure.set :as set]
     [grafir.adapter :as adapter]
     [grafir.auth :as auth]
     [grafir.budget :as budget]
@@ -515,19 +516,36 @@
         cost-children (volatile! [])
         max-depth (volatile! level)
         req-parent-keys (volatile! #{})
-        ;; Collect explicit + required fields on this object
-        explicit-field-names (into #{} (map :field-name) merged-sels)
+        concrete-parent? (= :object (:kind (get all-types parent-type-kw)))
+        ;; Object types a selection applies to, so a field selected on one
+        ;; object type never counts as selected on another.
+        selection-types (fn [sel]
+                          (if concrete-parent?
+                            #{parent-type-kw}
+                            (set (possible-concrete-types all-types parent-type-kw
+                                                          (:type-conditions sel)))))
+        required-names (into #{} (mapcat (comp :requires :field-def)) merged-sels)
+        ;; Required field name -> object types that already fetch it
+        covered-types (volatile!
+                        (reduce (fn [acc {:keys [field-name] :as sel}]
+                                  (if (contains? required-names field-name)
+                                    (update acc field-name (fnil into #{}) (selection-types sel))
+                                    acc))
+                                {}
+                                merged-sels))
         extra-requires (volatile! {})]
 
     ;; Collect :requires from all selected fields, keyed by the type that
     ;; declares the selected field (an object type for specialized selections).
-    (doseq [{:keys [field-def parent-type type-condition type-conditions]} merged-sels]
-      (doseq [rk (:requires field-def)]
-        (when-not (or (contains? explicit-field-names rk)
-                      (contains? @extra-requires [parent-type rk]))
-          (vswap! extra-requires assoc [parent-type rk]
-                  {:type-condition type-condition
-                   :type-conditions type-conditions}))))
+    (doseq [{:keys [field-def parent-type type-condition type-conditions] :as sel} merged-sels
+            :when (seq (:requires field-def))
+            :let [sel-types (selection-types sel)]
+            rk (:requires field-def)]
+      (when-not (set/subset? sel-types (get @covered-types rk #{}))
+        (vswap! covered-types update rk (fnil into #{}) sel-types)
+        (vswap! extra-requires assoc [parent-type rk type-conditions]
+                {:type-condition type-condition
+                 :type-conditions type-conditions})))
 
     (doseq [{:keys [response-key response-name field-name parent-type type-condition type-conditions field-def args selection-sets locations]} merged-sels]
       (deadline/check! (:deadline-ns pstate))
@@ -757,7 +775,7 @@
 
     ;; Append internal :requires fields for dynamic auth predicates
     (doseq [[[req-type rk] {:keys [type-condition type-conditions]}]
-            (sort-by (fn [[[t k]]] [(str k) (str t)]) @extra-requires)]
+            (sort-by (fn [[[t k conds]]] [(str k) (str t) (str conds)]) @extra-requires)]
       (when-let [rfdef (get-in all-types [req-type :fields rk])]
         (vswap! results conj (cond-> {:response-key rk
                                       :response-name (name rk)
