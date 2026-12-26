@@ -17,3 +17,22 @@ All passed. The combined namespace/test name set exactly matched the union of th
 ## Workflow coverage
 
 CI already caches Maven, gitlibs and lean/.lake/build, cancels superseded PR runs and limits its job to 45 minutes. Release serializes dispatches and sets 45/10/30/10 minute job limits. Release has no explicit dependency cache. Neither workflow forces --max-jobs 1. No time credited for speculative cache hits or repeated nix develop calls. No workflow or actions.lock change required for the Makefile opportunity.
+
+## Alternative for the same duplication from commit 0c99c4e
+
+The estimates overlap. Do not add them. This option retains PostgreSQL classpath isolation.
+
+Both CI and release verification run make check. Makefile lines 14 and 50-58 first run PostgreSQL unit tests alongside SQLite and DynamoDB, then scripts/run-pg-tests.sh runs the whole PostgreSQL suite via :test-pg. The second pass includes those same 40 tests and 445 assertions.
+
+For full checks only, omit the first PostgreSQL focus and retain the later suite. Keep the current standalone check-fast and check-clj coverage. This defers PostgreSQL unit failures until the database pass.
+
+Measured on the baseline VM with prefetched dependencies and fresh JVMs. A runs Makefile line 52 with --no-color. B removes only --focus grafir-pg. All invocations passed. A ran 49 tests and B ran 9.
+
+| Order | A seconds | B seconds | Saved seconds |
+| --- | ---: | ---: | ---: |
+| AB | 5.810 | 4.917 | 0.893 |
+| BA | 6.390 | 4.987 | 1.403 |
+| AB | 6.385 | 4.490 | 1.895 |
+| BA | 6.307 | 5.054 | 1.253 |
+
+Median paired saving is 1.328 execution seconds per full check. This is a local estimate of the affected step, excluding queue time. Hosted runner and JDK differences may change it.

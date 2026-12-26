@@ -175,5 +175,104 @@
         "exit": 0
       }
     ]
+  },
+  "independent_baseline_0c99c4e": {
+    "base": "bb973fda890ecc9f9cf991b472de27b49ac54a1e",
+    "command": "clojure -M:test --no-color",
+    "scope": "All four tests.edn suites including PostgreSQL integration. Excludes separate make check targets for oracle, examples, OTel, Lean and lint.",
+    "environment": {
+      "java": "OpenJDK 21.0.13 (project targets 25)",
+      "clojure_cli": "1.12.0.1530",
+      "clojure": "1.12.0 (resolved root test classpath, module manifests specify 1.12.8)",
+      "JAVA_OPTS": "-Xmx1500m -XX:TieredStopAtLevel=1",
+      "postgres": "17.5, loopback, one temporary cluster shared across runs",
+      "cpu_quota": 4
+    },
+    "timing": "Python monotonic clock around each serial fresh process, including JVM startup. Dependencies prefetched and database started before timing.",
+    "runs": [
+      {
+        "run": 1,
+        "wall_seconds": 12.57,
+        "exit": 0,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0
+      },
+      {
+        "run": 2,
+        "wall_seconds": 12.794,
+        "exit": 0,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0
+      },
+      {
+        "run": 3,
+        "wall_seconds": 11.884,
+        "exit": 0,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0
+      },
+      {
+        "run": 4,
+        "wall_seconds": 12.245,
+        "exit": 0,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0
+      },
+      {
+        "run": 5,
+        "wall_seconds": 12.246,
+        "exit": 0,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0
+      },
+      {
+        "run": 6,
+        "wall_seconds": 12.139,
+        "exit": 0,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0
+      },
+      {
+        "run": 7,
+        "wall_seconds": 11.715,
+        "exit": 0,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0
+      },
+      {
+        "run": 8,
+        "wall_seconds": 11.914,
+        "exit": 0,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0
+      },
+      {
+        "run": 9,
+        "wall_seconds": 12.154,
+        "exit": 0,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0
+      },
+      {
+        "run": 10,
+        "wall_seconds": 12.09,
+        "exit": 0,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0
+      }
+    ],
+    "median_seconds": 12.1465,
+    "mean_seconds": 12.1751,
+    "flakes_observed": 0
   }
 }

@@ -32,21 +32,6 @@
       "expected": "Reject supplied numeric extensions as an invalid GraphQL-over-HTTP parameter. Keep omitted extensions valid."
     },
     {
-      "id": "LEX-1",
-      "kind": "bug",
-      "path": "modules/grafir/src/grafir/gql/lexer.clj",
-      "lines": [
-        306,
-        319,
-        324,
-        337,
-        338
-      ],
-      "reproduce": "Call grafir.gql.lexer/tokenize on (str (char 34) (char 55296) (char 34)).",
-      "observed": "A string token and EOF are returned for a raw unpaired high surrogate. The escaped high surrogate raises a syntax error.",
-      "expected": "Reject a lone surrogate as an invalid GraphQL SourceCharacter. Accept a valid pair."
-    },
-    {
       "id": "PG-1",
       "kind": "duplicate assertion",
       "path": "modules/grafir-pg/test/grafir/pg/exec_test.clj",
@@ -57,6 +42,47 @@
       "reproduce": "Compare the adjacent string UUID cases in dedupe-and-canonical-parent-key-unit-test.",
       "observed": "Same u1, function, key type and string literal, with no intervening state change. canonical-parent-key delegates to types/decode-value at pg/exec.clj:207.",
       "expected": "Keep the UUID object, one string and the invalid case. The second identical string assertion adds no coverage."
+    },
+    {
+      "id": "G1",
+      "kind": "correctness",
+      "location": "modules/grafir/src/grafir/gql/lexer.clj:332-339",
+      "probe": "(grafir.gql.lexer/tokenize (str (char 34) (char 0xd800) (char 34)))",
+      "observed": "The returned string retains an isolated high surrogate (55296). Replacing it with 0xdc00 retains an isolated low surrogate (56320).",
+      "expected": "Reject non-scalar source characters with a syntax error under REQ-n6kf2. Keep valid UTF-16 pairs.",
+      "verify": "Compare raw units with the escaped surrogate checks at lines 308-324. Exercise both unpaired units and a valid pair."
+    },
+    {
+      "id": "G2",
+      "kind": "correctness",
+      "location": "modules/grafir/src/grafir/http/wire.clj:34-45",
+      "probe": "(grafir.http/negotiate-media-type {:headers {\"accept\" \"application/json;note=\\\"abc, application/graphql-response+json, xyz\\\"\"}} grafir.http/default-media-types)",
+      "observed": "Returns :graphql-response+json because a comma in the quoted value creates a new range.",
+      "expected": "Only application/json occurs as a media range. Quoted parameter text cannot select another response type.",
+      "verify": "Compare with an unquoted list of two media types and a quoted parameter containing an escaped quote."
+    },
+    {
+      "id": "G3",
+      "kind": "contract",
+      "location": "modules/grafir/src/grafir/http/wire.clj:35-38",
+      "probe": "(grafir.http/parse-accept \"invalid/type/extra, text/plain\")",
+      "observed": "Returns both ranges, including subtype type/extra.",
+      "expected": "Only text/plain survives. The public docstring in http.clj:63-67 promises to skip malformed ranges.",
+      "verify": "Check type and subtype token grammar independently of quoted parameter splitting."
+    },
+    {
+      "id": "T1",
+      "kind": "partial-duplicate",
+      "location": "modules/grafir/test/grafir/gql/parser_test.clj:58-65",
+      "evidence": "Both this loop and lexer_test.clj:37-47 call lexer/tokenize on the same quoted escapes \\uDC00, \\u{}, \\u{110000} and \\u{D800} and require :syntax.",
+      "verify": "The parser loop never calls the parser. Preserve its unique inputs and move its explicit exception-kind check to the shared cases if consolidating."
+    },
+    {
+      "id": "T2",
+      "kind": "test-coverage",
+      "location": "modules/grafir/test/grafir/exec_hardening_test.clj:606-629",
+      "evidence": "The timeout case records calls but never reads them. Only first is selected, so second cannot execute even with broken early termination. A timeout before first also meets the response assertions.",
+      "verify": "Select both mutations and check the trace equals [:first] in the timeout case. The cancellation case at lines 653-660 already does both with a separate atom."
     }
   ]
 }

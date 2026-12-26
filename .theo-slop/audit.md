@@ -1,15 +1,26 @@
 # Stage 1 evidence
 
-Base `bb973fda890ecc9f9cf991b472de27b49ac54a1e`. Four findings await independent verification. See `audit.json` for paths and expected outcomes.
+Base `bb973fda890ecc9f9cf991b472de27b49ac54a1e`. Eight distinct findings from two audits await independent verification. See `audit.json` for paths and expected outcomes.
 
 | ID | Evidence | Impact |
 | --- | --- | --- |
 | HTTP-1 | Both Ring dialects accepted a valid JSON prefix followed by garbage. | Malformed requests can run a resolver. |
 | HTTP-2 | Numeric POST extensions reached execution in the default dialect. Apollo rejected them. | GraphQL-over-HTTP defines extensions as a map. The default GET parser already checks its shape. |
-| LEX-1 | The scanner accepted a raw lone high surrogate but rejected its escaped spelling. | A JVM string can contain a code unit outside the GraphQL Unicode scalar domain. |
+| G1 | The scanner accepted a raw lone high surrogate but rejected its escaped spelling. | A JVM string can contain a code unit outside the GraphQL Unicode scalar domain. |
 | PG-1 | Adjacent UUID assertions at lines 57 and 58 are identical. | Only the second assertion is redundant. |
 
-## Reproduction on the test classpath
+## Additional evidence from commit 0c99c4e
+
+The prior audit independently reproduced G1. Its four additional findings are included below. Both sets of probes target the same base.
+
+| ID | Observation | Scope |
+| --- | --- | --- |
+| G2 | Commas inside quoted Accept parameters introduce spurious ranges. | Content negotiation |
+| G3 | The Accept parser retains a subtype with an extra slash. | Public parser contract |
+| T1 | Lexer and parser tests both tokenize four identical invalid escapes. | Preserve distinct cases and exception checks. |
+| T2 | The mutation timeout case never selects the second field or checks the trace. | It cannot detect unintended continuation. |
+
+## Reproduction of HTTP-1, HTTP-2 and G1 on the test classpath
 
 The valid body serves as a control. The final call should throw for the escaped surrogate.
 
