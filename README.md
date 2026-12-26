@@ -55,6 +55,8 @@ Add [`io.github.conao3/grafir`](https://clojars.org/io.github.conao3/grafir) to 
 
 For batched PostgreSQL reads with per-parent limits, row filters, and column masks, add [`io.github.conao3/grafir-pg`](https://clojars.org/io.github.conao3/grafir-pg) at the same version.
 
+See [SQLite and DynamoDB test fixtures](docs/local-adapters.md) for the optional local modules.
+
 Plan review, execution analysis, and generic output types require grafir 0.3.0 or later; operation review, execution budgets, and error source locations require 0.3.1 or later.
 
 ## Run a query

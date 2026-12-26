@@ -1,0 +1,3 @@
+{:paths ["src"]
+ :deps {io.github.conao3/grafir {:local/root "../grafir"}
+        org.xerial/sqlite-jdbc {:mvn/version "3.50.3.0"}}}

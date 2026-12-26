@@ -2,8 +2,11 @@
  :deps {io.github.conao3/grafir {:local/root "modules/grafir"}
         io.github.conao3/grafir-pg {:local/root "modules/grafir-pg"}}
  :aliases
- {:test {:extra-paths ["modules/grafir/test" "modules/grafir-pg/test"]
-         :extra-deps {lambdaisland/kaocha {:mvn/version "1.91.1392"}
+ {:test {:extra-paths ["modules/grafir/test" "modules/grafir-pg/test"
+                      "modules/grafir-sqlite/test" "modules/grafir-ddb/test"]
+         :extra-deps {io.github.conao3/grafir-sqlite {:local/root "modules/grafir-sqlite"}
+                      io.github.conao3/grafir-ddb {:local/root "modules/grafir-ddb"}
+                      lambdaisland/kaocha {:mvn/version "1.91.1392"}
                       org.clojure/test.check {:mvn/version "1.1.3"}}
          :main-opts ["-m" "kaocha.runner"]}
   :test-core {:replace-deps {io.github.conao3/grafir {:local/root "modules/grafir"}

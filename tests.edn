@@ -4,4 +4,10 @@
           :source-paths ["modules/grafir/src"]}
          {:id :grafir-pg
           :test-paths ["modules/grafir-pg/test"]
-          :source-paths ["modules/grafir-pg/src"]}]}
+          :source-paths ["modules/grafir-pg/src"]}
+         {:id :grafir-sqlite
+          :test-paths ["modules/grafir-sqlite/test"]
+          :source-paths ["modules/grafir-sqlite/src"]}
+         {:id :grafir-ddb
+          :test-paths ["modules/grafir-ddb/test"]
+          :source-paths ["modules/grafir-ddb/src"]}]}
