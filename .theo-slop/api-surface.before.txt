@@ -1,0 +1,69 @@
+Stable namespaces per AGENTS.md at bb973fda890ecc9f9cf991b472de27b49ac54a1e
+ns-publics with :arglists or :value, sorted by qualified name
+grafir.adapter/DataSourceAdapter :value
+grafir.adapter/FieldValueAdapter :value
+grafir.adapter/OperationAdapter :value
+grafir.adapter/PlanningAdapter :value
+grafir.adapter/adapter? ([x])
+grafir.adapter/compile-field ([adapter type-name field-name field-def schema-opts])
+grafir.adapter/compile-type ([adapter type-name type-def schema-opts])
+grafir.adapter/execute-step ([adapter exec-ctx step parent-rows])
+grafir.adapter/field-parent-key ([adapter field-info])
+grafir.adapter/field-step-kind ([adapter field-info])
+grafir.adapter/field-value-adapter? ([x])
+grafir.adapter/get-adapter ([schema-or-adapters adapter-key])
+grafir.adapter/invoke-compile-field ([schema-or-adapters adapter-key type-name field-name field-def schema-opts])
+grafir.adapter/invoke-compile-type ([schema-or-adapters adapter-key type-name type-def schema-opts])
+grafir.adapter/invoke-execute-step ([schema-or-adapters adapter-key exec-ctx step parent-rows])
+grafir.adapter/invoke-plan-step ([schema-or-adapters adapter-key step-ctx])
+grafir.adapter/invoke-validate-plan-field ([schema-or-adapters adapter-key field-ir args auth-meta])
+grafir.adapter/operation-adapter? ([x])
+grafir.adapter/plan-field-kind ([adapter field-info])
+grafir.adapter/plan-parent-key ([adapter field-info])
+grafir.adapter/plan-step ([adapter step-ctx])
+grafir.adapter/planning-adapter? ([x])
+grafir.adapter/read-field-value ([adapter field-info parent-val])
+grafir.adapter/require-adapter ([schema-or-adapters adapter-key])
+grafir.adapter/validate-plan-field ([adapter field-ir args auth-meta])
+grafir.adapter/wrap-operation ([adapter exec-ctx op-info thunk])
+grafir.auth/authenticated? ([ctx])
+grafir.auth/ctx-user-id ([ctx])
+grafir.auth/eval-record ([rule ctx record] [rule ctx record policies] [rule ctx record policies args])
+grafir.auth/eval-record-outcome ([rule ctx record] [rule ctx record policies] [rule ctx record policies args])
+grafir.auth/principal-keys :value
+grafir.auth/required-fields ([rule] [rule policies])
+grafir.auth/resolve-rule ([rule] [rule policies])
+grafir.auth/simplify-rule ([rule ctx] [rule ctx policies] [rule ctx policies args])
+grafir.auth/static-eval ([rule ctx] [rule ctx policies] [rule ctx policies args])
+grafir.auth/validate-rule ([rule] [rule policies])
+grafir.core/analyze ([compiled-schema query] [compiled-schema query opts])
+grafir.core/budget-report ([input limits] [analysis limits external-requests])
+grafir.core/business-error ([type payload] [type payload opts])
+grafir.core/compile-schema ([schema-def])
+grafir.core/compile-sdl ([sdl-source] [sdl-source bindings])
+grafir.core/execute ([compiled-schema query] [compiled-schema query opts])
+grafir.core/explain ([compiled-schema query] [compiled-schema query opts])
+grafir.core/plan-diff ([before after])
+grafir.core/plan-report ([plan])
+grafir.core/print-sdl ([compiled-schema])
+grafir.core/review-operations ([store candidate] [store candidate opts])
+grafir.core/ring-handler ([opts])
+grafir.core/trusted-store ([compiled-schema docs-map] [compiled-schema docs-map opts])
+grafir.core/wrap-plan ([schema] [schema opts])
+grafir.http/apq-cache-atom ([])
+grafir.http/default-apq-max-entries :value
+grafir.http/default-apq-max-entry-bytes :value
+grafir.http/default-csrf-request-headers :value
+grafir.http/default-max-batch-size :value
+grafir.http/default-max-body-bytes :value
+grafir.http/default-media-types :value
+grafir.http/negotiate-media-type ([request] [request media-types])
+grafir.http/parse-accept ([accept])
+grafir.http/ring-handler ([{:keys [schema on-event on-error adapter-ctx adapter-ctx-fn wrap-mutation], :as opts}])
+grafir.http/wrap-plan ([schema] [schema opts])
+grafir.pg.core/adapter ([] [opts])
+grafir.pg.core/compile-child-batch-select ([spec])
+grafir.pg.core/compile-root-select ([spec])
+grafir.pg.core/decode-cursor ([cursor-str])
+grafir.pg.core/encode-cursor ([cursor-map])
+grafir.pg.core/with-consistent-read ([datasource f] [datasource opts f])
