@@ -1,0 +1,62 @@
+{
+  "base": "bb973fda890ecc9f9cf991b472de27b49ac54a1e",
+  "stage": 1,
+  "findings": [
+    {
+      "id": "HTTP-1",
+      "kind": "bug",
+      "path": "modules/grafir/src/grafir/http/request.clj",
+      "lines": [
+        188,
+        194,
+        330,
+        454
+      ],
+      "reproduce": "POST application/json with {\"query\":\"{ hello }\"} garbage to the hello fixture in http_request_bodies_test.clj.",
+      "observed": "Both dialects returned 200 with Hello, anon. The default json/read-str consumes the first value without checking for trailing input.",
+      "expected": "Reject trailing non-whitespace with 400 before execution. Keep trailing whitespace valid."
+    },
+    {
+      "id": "HTTP-2",
+      "kind": "bug",
+      "path": "modules/grafir/src/grafir/http/request.clj",
+      "lines": [
+        226,
+        227,
+        290,
+        332,
+        397
+      ],
+      "reproduce": "POST application/json with {\"query\":\"{ hello }\",\"extensions\":3} to the same fixture.",
+      "observed": "The default dialect replaces non-map extensions with {} and returns 200 with Hello, anon. Apollo returns 400. The default GET path also checks for an object.",
+      "expected": "Reject supplied numeric extensions as an invalid GraphQL-over-HTTP parameter. Keep omitted extensions valid."
+    },
+    {
+      "id": "LEX-1",
+      "kind": "bug",
+      "path": "modules/grafir/src/grafir/gql/lexer.clj",
+      "lines": [
+        306,
+        319,
+        324,
+        337,
+        338
+      ],
+      "reproduce": "Call grafir.gql.lexer/tokenize on (str (char 34) (char 55296) (char 34)).",
+      "observed": "A string token and EOF are returned for a raw unpaired high surrogate. The escaped high surrogate raises a syntax error.",
+      "expected": "Reject a lone surrogate as an invalid GraphQL SourceCharacter. Accept a valid pair."
+    },
+    {
+      "id": "PG-1",
+      "kind": "duplicate assertion",
+      "path": "modules/grafir-pg/test/grafir/pg/exec_test.clj",
+      "lines": [
+        57,
+        58
+      ],
+      "reproduce": "Compare the adjacent string UUID cases in dedupe-and-canonical-parent-key-unit-test.",
+      "observed": "Same u1, function, key type and string literal, with no intervening state change. canonical-parent-key delegates to types/decode-value at pg/exec.clj:207.",
+      "expected": "Keep the UUID object, one string and the invalid case. The second identical string assertion adds no coverage."
+    }
+  ]
+}

@@ -1,0 +1,179 @@
+{
+  "base": "bb973fda890ecc9f9cf991b472de27b49ac54a1e",
+  "environment": "Linux amd64, OpenJDK 21.0.13, CLI 1.12.0.1530, effective root Clojure 1.12.0, Kaocha 1.91.1392, -Xmx1g, local PostgreSQL 16.4 with citext. Project target JDK 25. Module declarations specify Clojure 1.12.8.",
+  "method": "Python monotonic elapsed time per fresh JVM including CLI and suite discovery. Dependencies prefetched. PostgreSQL initialized once before full runs. Root tests.edn, all four suites. Separate unit series ran first, with some concurrent setup work. Excludes Nix, Lean, oracle and other make check stages.",
+  "command": "clojure -M:test --no-color --reporter kaocha.report/documentation",
+  "full": {
+    "median_seconds": 12.132041,
+    "observed_flakes": 0,
+    "runs": [
+      {
+        "run": 1,
+        "seconds": 12.095694,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 2,
+        "seconds": 12.110661,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 3,
+        "seconds": 11.422278,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 4,
+        "seconds": 12.15342,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 5,
+        "seconds": 11.641743,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 6,
+        "seconds": 12.412403,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 7,
+        "seconds": 12.618245,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 8,
+        "seconds": 12.434425,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 9,
+        "seconds": 12.001759,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 10,
+        "seconds": 12.265181,
+        "tests": 287,
+        "assertions": 2486,
+        "failures": 0,
+        "exit": 0
+      }
+    ]
+  },
+  "unit_extra_args": "--skip-meta :integration",
+  "unit": {
+    "median_seconds": 9.794548,
+    "observed_flakes": 0,
+    "runs": [
+      {
+        "run": 1,
+        "seconds": 9.53708,
+        "tests": 259,
+        "assertions": 2301,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 2,
+        "seconds": 9.263167,
+        "tests": 259,
+        "assertions": 2301,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 3,
+        "seconds": 9.898816,
+        "tests": 259,
+        "assertions": 2301,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 4,
+        "seconds": 9.655416,
+        "tests": 259,
+        "assertions": 2301,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 5,
+        "seconds": 9.996852,
+        "tests": 259,
+        "assertions": 2301,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 6,
+        "seconds": 9.727186,
+        "tests": 259,
+        "assertions": 2301,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 7,
+        "seconds": 12.197265,
+        "tests": 259,
+        "assertions": 2301,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 8,
+        "seconds": 9.874491,
+        "tests": 259,
+        "assertions": 2301,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 9,
+        "seconds": 9.861911,
+        "tests": 259,
+        "assertions": 2301,
+        "failures": 0,
+        "exit": 0
+      },
+      {
+        "run": 10,
+        "seconds": 9.706262,
+        "tests": 259,
+        "assertions": 2301,
+        "failures": 0,
+        "exit": 0
+      }
+    ]
+  }
+}
