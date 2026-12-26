@@ -55,7 +55,6 @@
     (testing "canonical-parent-key normalizes typed keys and marks invalid values"
       (is (= u1 (canonical-key :uuid u1)))
       (is (= u1 (canonical-key :uuid "11111111-1111-1111-1111-111111111111")))
-      (is (= u1 (canonical-key :uuid "11111111-1111-1111-1111-111111111111")))
       (is (= ::pg-exec/invalid (canonical-key :uuid "not-a-uuid")))
       (is (= 42 (canonical-key :int4 "42")))
       (is (= ::pg-exec/invalid (canonical-key :int4 "nan"))))))

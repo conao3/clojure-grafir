@@ -25,24 +25,44 @@
     (catch NumberFormatException _ 0.0)))
 
 
+(defn- split-unquoted
+  "Split a header outside quoted strings, skipping escaped characters in quotes."
+  [^String s delimiter]
+  (let [n (.length s)
+        delimiter (char delimiter)]
+    (loop [i 0 start 0 quoted? false parts []]
+      (if (>= i n)
+        (conj parts (subs s start))
+        (let [c (.charAt s i)]
+          (cond
+            (and quoted? (= c \\)) (recur (+ i 2) start true parts)
+            (= c \") (recur (inc i) start (not quoted?) parts)
+            (and (not quoted?) (= c delimiter))
+            (recur (inc i) (inc i) false (conj parts (subs s start i)))
+            :else (recur (inc i) start quoted? parts)))))))
+
+
+(def ^:private media-token #"[a-zA-Z0-9!#$%&'*+.^_|\x60~-]+")
+
+
 (defn parse-accept
   "Parses an Accept header into media ranges [{:type :subtype :q}] (lower
    case, q defaulting to 1.0). Malformed ranges are skipped."
   [accept]
   (into []
         (keep (fn [part]
-                (let [[range & params] (map str/trim (str/split part #";"))
-                      [t st] (str/split (str/lower-case (or range "")) #"/" 2)]
-                  (when (and (not (str/blank? t)) (not (str/blank? st)))
-                    {:type t
-                     :subtype st
+                (let [[range & params] (map str/trim (split-unquoted part \;))
+                      [t st] (str/split range #"/" 2)]
+                  (when (and st (re-matches media-token t) (re-matches media-token st))
+                    {:type (str/lower-case t)
+                     :subtype (str/lower-case st)
                      :q (or (some (fn [p]
                                     (let [[k v] (map str/trim (str/split p #"=" 2))]
                                       (when (and (= "q" (str/lower-case k)) (some? v))
                                         (parse-q v))))
                                   params)
                             1.0)}))))
-        (str/split accept #",")))
+        (split-unquoted accept \,)))
 
 
 (defn- range-match

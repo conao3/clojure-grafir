@@ -97,3 +97,10 @@
     (is (= {:line 1 :column 4} (:loc (syntax-error-loc "1e+"))))
     (is (= {:line 1 :column 4} (:loc (syntax-error-loc "1.2.3"))))
     (is (= {:line 1 :column 2} (:loc (syntax-error-loc "1_0"))))))
+
+
+(deftest raw-surrogate-test
+  (doseq [unit [0xD800 0xDC00]]
+    (is (= {:line 2 :column 3}
+           (:loc (syntax-error-loc (str "\n\"a" (char unit) "\""))))))
+  (is (= "😀" (:value (first (lexer/tokenize "\"😀\""))))))

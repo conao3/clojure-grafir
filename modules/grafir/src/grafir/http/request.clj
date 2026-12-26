@@ -185,7 +185,13 @@
 
 (defn- read-json-str
   [{:keys [read-json]} s]
-  (if (fn? read-json) (read-json s) (json/read-str s)))
+  (if (fn? read-json)
+    (read-json s)
+    (json/read-str s :extra-data-fn
+                   (fn [value remaining]
+                     (if (re-matches #"[ \t\r\n]*" (slurp remaining))
+                       value
+                       (json/on-extra-throw value remaining))))))
 
 
 (defn- parse-json-strict
@@ -224,7 +230,9 @@
   [m qparams]
   (let [m (string-keys m)
         ext (get m "extensions")
-        ext (if (map? ext) (string-keys ext) {})
+        _ (when (and (some? ext) (not (map? ext)))
+            (throw (bad-request "GraphQL extensions must be a JSON object")))
+        ext (string-keys ext)
         pq (get ext "persistedQuery")
         pq (when (map? pq) (string-keys pq))
         vars (get m "variables")]

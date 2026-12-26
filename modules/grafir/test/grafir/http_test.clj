@@ -460,3 +460,15 @@
           (is (= "no-store" (get-in resp [:headers "cache-control"])))
           (is (= 1 (count @errors-seen)))
           (is (empty? @http-stage-calls)))))))
+
+
+(deftest accept-range-syntax-test
+  (doseq [note ["a, application/graphql-response+json, b"
+                "a\\\", application/graphql-response+json, b"
+                "a;q=0;b"]]
+    (is (= [{:type "application" :subtype "json" :q 0.5}]
+           (http/parse-accept (str "application/json;note=\"" note "\";q=0.5")))))
+  (is (= [{:type "text" :subtype "plain" :q 1.0}
+          {:type "application" :subtype "graphql-response+json" :q 1.0}
+          {:type "*" :subtype "*" :q 1.0}]
+         (http/parse-accept "text/plain, invalid/type/extra, bad type/x, Application/graphql-response+json, */*"))))

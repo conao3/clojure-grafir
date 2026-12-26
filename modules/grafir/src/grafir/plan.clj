@@ -22,7 +22,9 @@
     (java.nio.charset
       StandardCharsets)
     (java.security
-      MessageDigest)))
+      MessageDigest)
+    (java.util
+      HexFormat)))
 
 
 (set! *warn-on-reflection* true)
@@ -36,11 +38,8 @@
   "Computes lowercase hexadecimal SHA-256 digest of string s."
   [^String s]
   (let [md (MessageDigest/getInstance "SHA-256")
-        bytes (.digest md (.getBytes s StandardCharsets/UTF_8))
-        sb (StringBuilder. (* 2 (alength bytes)))]
-    (dotimes [i (alength bytes)]
-      (.append sb (format "%02x" (bit-and 0xff (aget bytes i)))))
-    (.toString sb)))
+        bytes (.digest md (.getBytes s StandardCharsets/UTF_8))]
+    (.formatHex (HexFormat/of) bytes)))
 
 
 (defn- document-operations

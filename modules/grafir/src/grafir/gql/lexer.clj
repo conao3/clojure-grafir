@@ -329,6 +329,14 @@
                               (recur (+ pos 6) (+ col 6))))))
                       (throw (syntax-error (str "Invalid escape sequence: \\" esc) start-line col)))))
 
+                (Character/isSurrogate c)
+                (if (and (< (inc pos) n) (Character/isSurrogatePair c (.charAt src (inc pos))))
+                  (do
+                    (.append sb c)
+                    (.append sb (.charAt src (inc pos)))
+                    (recur (+ pos 2) (+ col 2)))
+                  (throw (syntax-error "Lone surrogate in string" start-line col)))
+
                 (and (< code 0x0020) (not= c \tab))
                 (throw (syntax-error (str "Invalid character in string: " (format "U+%04X" code))
                                      start-line col))

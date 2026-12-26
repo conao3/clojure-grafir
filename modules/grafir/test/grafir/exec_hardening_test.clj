@@ -6,6 +6,7 @@
     [clojure.test.check.generators :as gen]
     [clojure.test.check.properties :as prop]
     [grafir.adapter :as adapter]
+    [grafir.deadline :as deadline]
     [grafir.exec :as exec]
     [grafir.plan :as plan]
     [grafir.schema.core :as schema]))
@@ -605,6 +606,7 @@
 
   (testing ":wrap-mutation does not downgrade TIMEOUT or CANCELLED to field null-node or run subsequent mutations"
     (let [calls (atom [])
+          started (atom nil)
           s (schema/compile-schema
               {:auth-mode :permissive
                :types {:Payload {:fields {:ok {:type :Boolean}}}
@@ -612,6 +614,7 @@
                        :Mutation {:fields {:first {:type :Payload
                                                    :resolve (fn [_ _ _]
                                                               (swap! calls conj :first)
+                                                              (reset! started (System/nanoTime))
                                                               (Thread/sleep 80)
                                                               {:ok true})}
                                            :second {:type :Payload
@@ -620,10 +623,14 @@
                                                                {:ok true})}}}}})
           ;; Timeout fires in post-mutation selection set inside wrap-mutation thunk:
           ;; must abort the entire request with {:data nil}, not {:data {:first nil}}.
-          timeout-res (exec/execute s
-                                    "mutation { first { ok } }"
-                                    {:timeout-ms 25
-                                     :wrap-mutation (fn [_ _ thunk] (thunk))})]
+          ;; Exclude planning and scheduling delays before the first resolver.
+          now (fn [] (if-let [t @started] (- (System/nanoTime) t) 0))
+          timeout-res (with-redefs [deadline/now-ns now]
+                        (exec/execute s
+                                      "mutation { first { ok } second { ok } }"
+                                      {:timeout-ms 25
+                                       :wrap-mutation (fn [_ _ thunk] (thunk))}))]
+      (is (= [:first] @calls))
       (is (nil? (:data timeout-res)))
       (is (= "TIMEOUT" (get-in timeout-res [:errors 0 :extensions :code])))
       (is (nil? (get-in timeout-res [:errors 0 :path]))))

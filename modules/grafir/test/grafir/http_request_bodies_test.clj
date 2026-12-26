@@ -102,3 +102,18 @@
       (is (= #{(plan/sha256-hex small)} (set (keys (:entries @cache))))))
     (testing "the default limit is 65536 bytes"
       (is (= 65536 http/default-apq-max-entry-bytes)))))
+
+
+(deftest json-request-validation-test
+  (doseq [dialect [:grafir :apollo]]
+    (let [handler (http/ring-handler {:schema test-schema :request-dialect dialect :allow-batch? true})
+          status (fn [payload] (:status (handler (post payload))))
+          query {:query "{ hello }"}
+          text (json/write-str query)]
+      (is (= 200 (status (str text " \t\r\n"))))
+      (doseq [suffix ["garbage" "{}" "\f"]]
+        (is (= 400 (status (str text suffix)))))
+      (doseq [ext [nil {}]]
+        (is (= 200 (status (assoc query :extensions ext)))))
+      (is (= 400 (status (json/write-str (assoc query :extensions 3)))))
+      (is (= 400 (status [query (assoc query :extensions false)]))))))
