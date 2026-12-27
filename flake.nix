@@ -50,7 +50,7 @@
               pkgs.cljstyle
               pkgs.lean4
               leanfran
-              inputs.leankeel.packages.${system}.default
+              (inputs.leankeel.packages.${system}.default.overrideAttrs { doCheck = false; })
               pkgs.postgresql
               pkgs.nodejs_26
               pkgs.gnumake
