@@ -27,10 +27,8 @@ fi
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
-sed \
-  -e "s|output-dir = \"modules/|output-dir = \"$tmp_dir/modules/|" \
-  -e "s|lake-dir = \"lean\"|lake-dir = \"$repo_root/lean\"|" \
-  leanfran.toml > "$tmp_dir/leanfran.toml"
+cp "$repo_root/leanfran.toml" "$tmp_dir/leanfran.toml"
+tar -C "$repo_root" --exclude='lean/.lake' -cf - lean | tar -C "$tmp_dir" -xf -
 
 leanfran generate --dir "$tmp_dir" >/dev/null
 

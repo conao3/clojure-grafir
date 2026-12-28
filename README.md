@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/assets/banner.png" alt="grafir: Inspectable Plan-IR GraphQL engine for JVM Clojure with a Lean 4 verified kernel" width="880"></p>
 <p align="center"><strong>Inspectable Plan-IR GraphQL engine for JVM Clojure with a Lean 4 verified kernel</strong></p>
-<p align="center"><a href="https://clojars.org/io.github.conao3/grafir"><img src="https://img.shields.io/clojars/v/io.github.conao3/grafir.svg" alt="Clojars"></a> <a href="https://github.com/conao3/clojure-grafir/releases"><img src="https://img.shields.io/github/v/release/conao3/clojure-grafir" alt="GitHub Release"></a> <a href="https://github.com/conao3/clojure-grafir/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/clojure-grafir" alt="License: Apache-2.0"></a> <a href="modules/grafir/deps.edn"><img src="https://img.shields.io/badge/Clojure-1.12.8-5881D8" alt="Clojure 1.12.8"></a> <a href="lean/lean-toolchain"><img src="https://img.shields.io/badge/Lean-v4.35.0-blue" alt="Lean v4.35.0"></a> <a href="https://github.com/conao3/clojure-grafir/stargazers"><img src="https://img.shields.io/github/stars/conao3/clojure-grafir?style=flat" alt="GitHub stars"></a></p>
+<p align="center"><a href="https://clojars.org/io.github.conao3/grafir"><img src="https://img.shields.io/clojars/v/io.github.conao3/grafir.svg" alt="Clojars"></a> <a href="https://github.com/conao3/clojure-grafir/releases"><img src="https://img.shields.io/github/v/release/conao3/clojure-grafir" alt="GitHub Release"></a> <a href="https://github.com/conao3/clojure-grafir/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/clojure-grafir" alt="License: Apache-2.0"></a> <a href="modules/grafir/deps.edn"><img src="https://img.shields.io/badge/Clojure-1.12.8-5881D8" alt="Clojure 1.12.8"></a> <a href="lean/lean-toolchain"><img src="https://img.shields.io/badge/Lean-v4.37.1-blue" alt="Lean v4.37.1"></a> <a href="https://github.com/conao3/clojure-grafir/stargazers"><img src="https://img.shields.io/github/stars/conao3/clojure-grafir?style=flat" alt="GitHub stars"></a></p>
 <p align="center"><a href="#quick-start">Quick start</a> | <a href="#before-and-after">Before and after</a> | <a href="#capabilities">Capabilities</a> | <a href="#license">License</a></p>
 <h1>grafir</h1>
 
@@ -10,7 +10,7 @@ Most GraphQL engines hide resolver dispatch, batching, authorization, and cost c
 
 Add `grafir` (and optionally `grafir-pg` for PostgreSQL) to `deps.edn`:
 
-```clojure
+```edn
 {:deps {io.github.conao3/grafir    {:mvn/version "0.3.1"}
         io.github.conao3/grafir-pg {:mvn/version "0.3.1"}}}
 ```
@@ -20,8 +20,17 @@ Compile a schema, inspect the execution plan, and execute or analyze an operatio
 ```clojure
 (require '[grafir.core :as grafir])
 
+(def schema-sdl
+  "type Author { name: String }
+   type Post { id: ID, title: String, author: Author }
+   type Query { posts: [Post] }")
+
+(def resolvers
+  {:Query {:posts (fn [_ _ _]
+                    [{:id "1" :title "Hello" :author {:name "Ada"}}])}})
+
 (def compiled
-  (grafir/compile-schema schema-sdl resolvers))
+  (grafir/compile-sdl schema-sdl {:resolvers resolvers}))
 
 ;; Inspect the EDN Plan-IR before running any resolver
 (grafir/explain compiled "{ posts { id title author { name } } }" {})
@@ -43,7 +52,7 @@ clojure -M examples/plan_report.clj
 
 Running `clojure -M examples/plan_report.clj` compares a naive per-item `:resolve` step against a batched `:batch-resolve` step directly in the Plan-IR and analysis output:
 
-```clojure
+```edn
 ;; Before: per-item resolver (N+1 calls)
 {:op :resolve
  :field :Post/author
