@@ -29,10 +29,15 @@ jobs:
           path: |
             ~/.m2/repository
             ~/.gitlibs
-            lean/.lake/build
-          key: grafir-deps-${{ runner.os }}-${{ hashFiles('flake.lock', 'deps.edn', 'modules/*/deps.edn', 'lean/lakefile.toml', 'lean/lean-toolchain', 'lean/**/*.lean') }}
+          key: grafir-jvm-${{ runner.os }}-${{ hashFiles('deps.edn', 'modules/*/deps.edn') }}
           restore-keys: |
-            grafir-deps-${{ runner.os }}-
+            grafir-jvm-${{ runner.os }}-
+      - uses: actions/cache@v6.1.0
+        with:
+          path: lean/.lake/build
+          key: grafir-lean-${{ runner.os }}-${{ hashFiles('flake.lock', 'lean/lean-toolchain') }}-${{ hashFiles('lean/lakefile.toml', 'lean/**/*.lean') }}
+          restore-keys: |
+            grafir-lean-${{ runner.os }}-${{ hashFiles('flake.lock', 'lean/lean-toolchain') }}-
       - name: Run full check suite
         run: nix develop -c make check
       - name: Audit Lean kernel mutations
