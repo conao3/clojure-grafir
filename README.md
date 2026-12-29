@@ -11,8 +11,8 @@ Most GraphQL engines hide resolver dispatch, batching, authorization, and cost c
 Add `grafir` (and optionally `grafir-pg` for PostgreSQL) to `deps.edn`:
 
 ```edn
-{:deps {io.github.conao3/grafir    {:mvn/version "0.3.1"}
-        io.github.conao3/grafir-pg {:mvn/version "0.3.1"}}}
+{:deps {io.github.conao3/grafir    {:mvn/version "0.4.0"}
+        io.github.conao3/grafir-pg {:mvn/version "0.4.0"}}}
 ```
 
 Compile a schema, inspect the execution plan, and execute or analyze an operation:
