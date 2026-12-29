@@ -386,11 +386,11 @@
         "wasm-tools": "wasm-tools"
       },
       "locked": {
-        "lastModified": 1798434239,
-        "narHash": "sha256-v+SDWBlyWJPcFtE/mZ1g35XMCdO3XNW6Cxd8gcfZrRg=",
+        "lastModified": 1798505498,
+        "narHash": "sha256-z6SOL6idGzXnAgjamVW2u+d09yQ3TU5uq8NvdAt1IW8=",
         "owner": "conao3",
         "repo": "lean-leanfran",
-        "rev": "75ba89c200c18f51c5496ebfdd26b476c6e22a8e",
+        "rev": "0aff441e57487b5aca7518bf0b50f03d3bd5becf",
         "type": "github"
       },
       "original": {
